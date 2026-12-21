@@ -1,0 +1,54 @@
+# 密钥与本地配置
+config.env
+*.env
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.venv/
+venv/
+
+# 运行期产物
+data/logs/
+data/cache/
+tts_output/
+*.log
+
+# 模型与权重
+vosk-model/
+*.bin
+*.safetensors
+*.pt
+*.pth
+models/
+pretrained_models/
+
+# 音频
+*.wav
+*.mp3
+
+# IDE / 系统
+.idea/
+.vscode/
+*.swp
+*~ 
+.DS_Store
+Thumbs.db
+
+# 旧项目里的启动脚本
+api_v2.bat
+# 运行期数据（trace / 记忆库）
+data/*.jsonl
+data/*.db
+data/*.db-*
+
+# 立绘原图（约 20 MB，本地保留，不入库）
+static/prep_png/
+
+# 测试与打包缓存
+.pytest_cache/
+*.egg-info/
+build/
+dist/
