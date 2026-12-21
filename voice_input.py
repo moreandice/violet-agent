@@ -6,16 +6,26 @@ from pathlib import Path
 
 _MODEL_PATH = str(Path(__file__).parent / "vosk-model" / "vosk-model-small-cn-0.22")
 
-if not os.path.exists(_MODEL_PATH):
-    raise FileNotFoundError(
-        f"Vosk模型未找到: {_MODEL_PATH}\n"
-        f"请下载 vosk-model-small-cn-0.22.zip 解压到 vosk-model 目录"
-    )
-
-_model = vosk.Model(_MODEL_PATH)
+# 惰性加载：import 本模块不碰磁盘 / 不加载模型，第一次真正要识别时才加载。
+# 这样 `import voice_input`（例如被 ui.chat_window 顺带 import）不会拖慢启动，
+# 也不会在模型目录缺失时直接抛 FileNotFoundError。
+_model = None
 
 _recording = False
 _audio_buffer = []
+
+
+def _get_model():
+    """返回 Vosk 模型；首次调用时才加载。"""
+    global _model
+    if _model is None:
+        if not os.path.exists(_MODEL_PATH):
+            raise FileNotFoundError(
+                f"Vosk模型未找到: {_MODEL_PATH}\n"
+                f"请下载 vosk-model-small-cn-0.22.zip 解压到 vosk-model 目录"
+            )
+        _model = vosk.Model(_MODEL_PATH)
+    return _model
 
 
 def _record_thread():
@@ -55,7 +65,7 @@ def stop_and_recognize() -> str:
     if not _audio_buffer:
         return "未检测到语音，请重试"
 
-    rec = vosk.KaldiRecognizer(_model, 16000)
+    rec = vosk.KaldiRecognizer(_get_model(), 16000)
     for chunk in _audio_buffer:
         rec.AcceptWaveform(chunk)
     result = json.loads(rec.FinalResult())
