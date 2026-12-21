@@ -1,0 +1,653 @@
+r"""工具层回归测试（离线、可重复）。
+
+覆盖三块：
+- tools.base：clip / ToolResult.to_message / safe_run 的校验、异常包装、强制超时；
+- tools.registry：注册不变量（fail-fast）与 build_registry 的 7 个内置工具；
+- tools.impl：文件沙箱（正常路径 + 边界）与联网工具适配器（用 fake crawler，不联网）。
+
+运行：
+    .venv\Scripts\python.exe -m pytest tests/ -q
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+
+import pytest
+from pydantic import BaseModel
+
+from tools.base import BaseTool, ToolResult, clip
+from tools.impl import build_registry
+from tools.impl import web
+from tools.impl.files import ListDirTool, ReadFileTool, SearchFilesTool, WriteFileTool
+from tools.impl.web import (
+    GetWeatherTool,
+    HotNewsTool,
+    MarketQuoteTool,
+)
+from tools.registry import ToolRegistry
+
+# ------------------------------------------------------------ 测试用工具
+
+
+class EchoArgs(BaseModel):
+    text: str
+
+
+class EchoTool(BaseTool):
+    name = "echo"
+    description = "测试用回显工具"
+    args_schema = EchoArgs
+    timeout = 1.0
+
+    def run(self, text: str) -> ToolResult:
+        return ToolResult(True, output=text)
+
+
+class ExplodingTool(EchoTool):
+    def run(self, text: str) -> ToolResult:
+        raise RuntimeError("boom")
+
+
+class BadReturnTool(EchoTool):
+    def run(self, text: str) -> ToolResult:  # type: ignore[override]
+        return "not a ToolResult"  # type: ignore[return-value]
+
+
+class BlockingTool(EchoTool):
+    timeout = 0.05
+
+    def __init__(self) -> None:
+        self.gate = threading.Event()
+
+    def run(self, text: str) -> ToolResult:
+        self.gate.wait(5.0)  # 正常情况由测试在 finally 里放行，避免测试进程拖尾
+        return ToolResult(True, output=text)
+
+
+def _make_tool(**overrides) -> BaseTool:
+    """按需改属性的 EchoTool 实例，用来测 registry 的不变量。"""
+    tool = EchoTool()
+    for key, value in overrides.items():
+        setattr(tool, key, value)
+    return tool
+
+
+# ------------------------------------------------------------ base
+
+
+def test_clip_keeps_short_text_and_truncates_middle():
+    assert clip("hello", limit=10) == "hello"
+    assert clip("hello", limit=0) == "hello"
+
+    out = clip("abcdefghij", limit=6)
+    assert out == "abc\n...[已截断 4 字]...\nhij"
+
+
+def test_tool_result_to_message_semantics_and_limit():
+    assert ToolResult(True, output="ok").to_message() == "ok"
+    assert ToolResult(True, output="   ").to_message() == "(工具执行成功，无文本输出)"
+    assert ToolResult(False, error="坏了").to_message() == "[工具执行失败] 坏了"
+    assert ToolResult(False).to_message() == "[工具执行失败] 未知错误"
+
+    long_msg = ToolResult(True, output="x" * 100).to_message(limit=20)
+    assert "已截断 80 字" in long_msg
+    assert len(long_msg) < 100
+
+
+def test_safe_run_rejects_non_dict_and_validation_errors():
+    tool = EchoTool()
+
+    res = tool.safe_run(["not", "a", "dict"])  # type: ignore[arg-type]
+    assert not res.ok
+    assert "JSON 对象" in res.error
+    assert "list" in res.error
+
+    res = tool.safe_run({})
+    assert not res.ok
+    assert "参数校验失败" in res.error
+    assert "text" in res.error
+
+    res = tool.safe_run({"text": 123})
+    assert not res.ok
+    assert "参数校验失败" in res.error
+
+
+def test_safe_run_wraps_exceptions_and_bad_return_values():
+    res = ExplodingTool().safe_run({"text": "x"})
+    assert not res.ok
+    assert "工具内部异常" in res.error
+    assert "RuntimeError" in res.error
+    assert "boom" in res.error
+
+    res = BadReturnTool().safe_run({"text": "x"})
+    assert not res.ok
+    assert "返回值类型错误" in res.error
+    assert "ToolResult" in res.error
+
+
+def test_safe_run_times_out_without_waiting_for_blocked_thread():
+    tool = BlockingTool()
+    try:
+        started = time.perf_counter()
+        res = tool.safe_run({"text": "x"})
+        elapsed_wall = time.perf_counter() - started
+    finally:
+        tool.gate.set()
+
+    assert not res.ok
+    assert "超时" in res.error
+    assert res.elapsed < 1.0
+    assert elapsed_wall < 1.0  # 线程还卡着，但 safe_run 已经返回了
+
+
+def test_requires_confirmation_is_derived_from_permission():
+    assert EchoTool().permission == "L1"
+    assert EchoTool().requires_confirmation is False
+
+    tool = _make_tool(permission="L3")
+    assert tool.requires_confirmation is True
+
+
+def test_safe_run_sets_elapsed_and_passes_args():
+    res = EchoTool().safe_run({"text": "你好"})
+    assert res.ok
+    assert res.output == "你好"
+    assert res.elapsed >= 0.0
+    assert res.artifacts == []
+
+
+# ------------------------------------------------------------ registry
+
+
+def test_build_registry_has_seven_tools_in_stable_order():
+    reg = build_registry()
+    assert reg.names() == [
+        "get_weather",
+        "hot_news",
+        "market_quote",
+        "list_dir",
+        "read_file",
+        "search_files",
+        "write_file",
+    ]
+    assert len(reg) == 7
+
+    for name in reg.names():
+        assert name in reg
+        assert reg.get(name) is not None
+    assert reg.get("不存在的工具") is None
+
+    risky = [t.name for t in reg if t.requires_confirmation]
+    assert risky == ["write_file"]  # 只有 L3 需要确认
+
+
+def test_registry_schemas_are_json_serializable_and_match_names():
+    reg = build_registry()
+    schemas = reg.schemas()
+    assert len(schemas) == 7
+    dumped = json.dumps(schemas, ensure_ascii=False)
+    assert "get_weather" in dumped
+
+    for tool, schema in zip(reg, schemas):
+        assert schema["type"] == "function"
+        assert schema["function"]["name"] == tool.name
+        assert schema["function"]["description"] == tool.description
+        assert "parameters" in schema["function"]
+
+
+def test_registry_fail_fast_on_duplicate_and_bad_registration():
+    reg = ToolRegistry()
+    reg.register(EchoTool())
+
+    with pytest.raises(ValueError, match="工具名重复"):
+        reg.register(_make_tool(name="echo"))
+
+    with pytest.raises(TypeError, match="实例"):
+        reg.register(EchoTool)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("override", "exc", "needle"),
+    [
+        ({"name": "  "}, ValueError, "name"),
+        ({"name": " bad"}, ValueError, "首尾空白"),
+        ({"description": ""}, ValueError, "description"),
+        ({"permission": "L9"}, ValueError, "permission"),
+        ({"timeout": 0}, ValueError, "timeout"),
+        ({"timeout": True}, ValueError, "timeout"),
+        ({"args_schema": object}, TypeError, "args_schema"),
+    ],
+)
+def test_registry_rejects_invalid_tool_definitions(override, exc, needle):
+    reg = ToolRegistry()
+    tool = _make_tool(**override)
+    with pytest.raises(exc, match=needle):
+        reg.register(tool)
+
+
+def test_registry_clear_and_syntax_sugar():
+    reg = build_registry()
+    assert len(reg) == 7
+    reg.clear()
+    assert len(reg) == 0
+    assert reg.names() == []
+    assert list(reg) == []
+
+
+# ------------------------------------------------------------ files: list_dir
+
+
+@pytest.fixture
+def root(tmp_path):
+    """独立工作区根：注入到文件工具，绝不碰真实 workspace/。"""
+    path = tmp_path / "workspace"
+    path.mkdir()
+    return path
+
+
+def test_list_dir_empty(root):
+    res = ListDirTool(root).safe_run({})
+    assert res.ok
+    assert "空的" in res.output
+
+
+def test_list_dir_lists_dirs_first_then_files_sorted(root):
+    (root / "a_dir").mkdir()
+    (root / "B.txt").write_text("abc", encoding="utf-8")
+    (root / "z.txt").write_text("hello", encoding="utf-8")
+
+    res = ListDirTool(root).safe_run({"path": "."})
+    assert res.ok
+    lines = res.output.splitlines()
+    assert lines[0] == "目录 .（共 1 个子目录、2 个文件）："
+    assert lines[1] == "[目录] a_dir/"
+    assert lines[2] == "[文件] B.txt  (3 B)"
+    assert lines[3] == "[文件] z.txt  (5 B)"
+
+
+def test_list_dir_missing_and_file_path(root):
+    (root / "f.txt").write_text("x", encoding="utf-8")
+
+    res = ListDirTool(root).safe_run({"path": "missing"})
+    assert not res.ok
+    assert "目录不存在" in res.error
+
+    res = ListDirTool(root).safe_run({"path": "f.txt"})
+    assert not res.ok
+    assert "是文件不是目录" in res.error
+
+
+def test_list_dir_rejects_traversal(root):
+    res = ListDirTool(root).safe_run({"path": "../"})
+    assert not res.ok
+    assert "越出工作区边界" in res.error
+
+
+# ------------------------------------------------------------ files: read_file
+
+
+def test_read_file_returns_numbered_lines_and_continuation_hint(root):
+    (root / "notes.txt").write_text("alpha\nbeta\ngamma\n", encoding="utf-8")
+
+    res = ReadFileTool(root).safe_run(
+        {"path": "notes.txt", "start_line": 2, "max_lines": 1}
+    )
+    assert res.ok
+    assert "共 3 行" in res.output
+    assert "第 2-2 行" in res.output
+    assert "   2| beta" in res.output
+    assert "alpha" not in res.output
+    assert "start_line=3" in res.output
+
+
+def test_read_file_empty_file_is_success(root):
+    (root / "empty.txt").write_text("", encoding="utf-8")
+    res = ReadFileTool(root).safe_run({"path": "empty.txt"})
+    assert res.ok
+    assert "空文件，0 行" in res.output
+
+
+def test_read_file_out_of_range_and_missing_and_directory(root):
+    (root / "notes.txt").write_text("a\nb\n", encoding="utf-8")
+    (root / "sub").mkdir()
+
+    res = ReadFileTool(root).safe_run({"path": "notes.txt", "start_line": 3})
+    assert not res.ok
+    assert "超出范围" in res.error
+
+    res = ReadFileTool(root).safe_run({"path": "missing.txt"})
+    assert not res.ok
+    assert "文件不存在" in res.error
+
+    res = ReadFileTool(root).safe_run({"path": "sub"})
+    assert not res.ok
+    assert "是目录不是文件" in res.error
+
+
+def test_read_file_supports_utf8_bom_and_gbk(root):
+    (root / "bom.txt").write_bytes(b"\xef\xbb\xbfhello\n")
+    (root / "gbk.txt").write_bytes("中文标题\n第二行\n".encode("gb18030"))
+
+    res = ReadFileTool(root).safe_run({"path": "bom.txt"})
+    assert res.ok
+    assert "hello" in res.output
+    assert "\ufeff" not in res.output
+
+    res = ReadFileTool(root).safe_run({"path": "gbk.txt"})
+    assert res.ok
+    assert "中文标题" in res.output
+
+
+def test_read_file_rejects_binary_and_validates_args(root):
+    (root / "bin.dat").write_bytes(b"abc\x00def")
+    (root / "notes.txt").write_text("a\n", encoding="utf-8")
+    tool = ReadFileTool(root)
+
+    res = tool.safe_run({"path": "bin.dat"})
+    assert not res.ok
+    assert "二进制" in res.error
+
+    res = tool.safe_run({})
+    assert not res.ok
+    assert "参数校验失败" in res.error
+
+    res = tool.safe_run({"path": "notes.txt", "max_lines": 501})
+    assert not res.ok
+    assert "参数校验失败" in res.error
+
+    res = tool.safe_run({"path": "notes.txt", "start_line": 0})
+    assert not res.ok
+    assert "参数校验失败" in res.error
+
+
+def test_read_file_rejects_symlink_escape_when_supported(root, tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("top secret", encoding="utf-8")
+
+    link = root / "link"
+    try:
+        link.symlink_to(outside, target_is_directory=True)
+    except OSError as err:  # Windows 未开开发者模式时普通用户建不了符号链接
+        pytest.skip(f"当前环境不允许创建符号链接：{err}")
+
+    res = ReadFileTool(root).safe_run({"path": "link/secret.txt"})
+    assert not res.ok
+    assert "越出工作区边界" in res.error
+    assert "top secret" not in res.output
+
+
+# ------------------------------------------------------------ files: search_files
+
+
+def test_search_files_matches_name_and_content_case_insensitively(root):
+    (root / "notes").mkdir()
+    (root / "notes" / "Report.md").write_text("Alpha line\nbeta\n", encoding="utf-8")
+    (root / "other.txt").write_text("nothing ALPHA here\n", encoding="utf-8")
+    (root / "Meeting_Plan.md").write_text("no body match", encoding="utf-8")
+    (root / ".hidden.txt").write_text("alpha hidden", encoding="utf-8")
+
+    res = SearchFilesTool(root).safe_run({"keyword": "ALPHA"})
+    assert res.ok
+    assert "notes/Report.md:1" in res.output
+    assert "other.txt:1" in res.output
+    assert ".hidden.txt" not in res.output
+
+    res = SearchFilesTool(root).safe_run({"keyword": "meeting"})
+    assert res.ok
+    assert "[文件名] Meeting_Plan.md" in res.output
+
+
+def test_search_files_no_hit_is_success_not_failure(root):
+    (root / "a.txt").write_text("hello", encoding="utf-8")
+    res = SearchFilesTool(root).safe_run({"keyword": "找不到的词"})
+    assert res.ok
+    assert "没有找到" in res.output
+
+
+def test_search_files_respects_max_results_and_rejects_bad_path(root):
+    (root / "a.txt").write_text("needle 1\nneedle 2\n", encoding="utf-8")
+    (root / "b.txt").write_text("needle 3\n", encoding="utf-8")
+
+    res = SearchFilesTool(root).safe_run({"keyword": "needle", "max_results": 1})
+    assert res.ok
+    assert "已达返回上限 1 条" in res.output
+
+    res = SearchFilesTool(root).safe_run({"keyword": "needle", "path": "a.txt"})
+    assert not res.ok
+    assert "是文件不是目录" in res.error
+
+    res = SearchFilesTool(root).safe_run({"keyword": "   "})
+    assert not res.ok
+    assert "keyword 不能为空" in res.error
+
+    res = SearchFilesTool(root).safe_run({})
+    assert not res.ok
+    assert "参数校验失败" in res.error
+
+
+# ------------------------------------------------------------ files: write_file
+
+
+def test_write_file_create_makes_parents_and_records_artifact(root):
+    res = WriteFileTool(root).safe_run(
+        {"path": "notes/todo.md", "content": "第一行\n第二行"}
+    )
+    assert res.ok
+    assert "已新建" in res.output
+    target = (root / "notes" / "todo.md").resolve()
+    assert target.read_text(encoding="utf-8") == "第一行\n第二行"
+    assert target.read_bytes() == "第一行\n第二行".encode("utf-8")  # LF，不变成 CRLF
+    assert res.artifacts == [str(target)]
+
+
+def test_write_file_create_refuses_existing_file(root):
+    (root / "a.txt").write_text("old", encoding="utf-8")
+    res = WriteFileTool(root).safe_run({"path": "a.txt", "content": "new"})
+    assert not res.ok
+    assert "文件已存在" in res.error
+    assert (root / "a.txt").read_text(encoding="utf-8") == "old"
+
+
+def test_write_file_append_and_overwrite(root):
+    tool = WriteFileTool(root)
+    assert tool.safe_run({"path": "a.txt", "content": "old"}).ok
+
+    res = tool.safe_run({"path": "a.txt", "content": "\nnew", "mode": "append"})
+    assert res.ok
+    assert "已追加" in res.output
+    assert (root / "a.txt").read_text(encoding="utf-8") == "old\nnew"
+
+    res = tool.safe_run({"path": "a.txt", "content": "fresh", "mode": "overwrite"})
+    assert res.ok
+    assert "已覆盖" in res.output
+    assert (root / "a.txt").read_text(encoding="utf-8") == "fresh"
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    ["../escape.txt", "sub/../../escape.txt", "..\\escape.txt"],
+)
+def test_write_file_rejects_traversal_and_does_not_write_outside(root, tmp_path, bad_path):
+    res = WriteFileTool(root).safe_run({"path": bad_path, "content": "pwned"})
+    assert not res.ok
+    assert "越出工作区边界" in res.error
+    assert not (tmp_path / "escape.txt").exists()
+
+
+def test_write_file_rejects_absolute_paths_and_nul(root, tmp_path):
+    outside = tmp_path / "abs.txt"
+    res = WriteFileTool(root).safe_run({"path": str(outside), "content": "x"})
+    assert not res.ok
+    assert "只接受相对工作区根" in res.error
+    assert not outside.exists()
+
+    res = WriteFileTool(root).safe_run({"path": "a\x00b.txt", "content": "x"})
+    assert not res.ok
+    assert "NUL" in res.error
+
+
+def test_write_file_rejects_root_dir_existing_dir_and_too_long_content(root):
+    (root / "sub").mkdir()
+    tool = WriteFileTool(root)
+
+    res = tool.safe_run({"path": ".", "content": "x"})
+    assert not res.ok
+    assert "工作区根目录" in res.error
+
+    res = tool.safe_run({"path": "sub", "content": "x"})
+    assert not res.ok
+    assert "已存在的目录" in res.error
+
+    res = tool.safe_run({"path": "big.txt", "content": "x" * 100_001})
+    assert not res.ok
+    assert "太长" in res.error
+    assert not (root / "big.txt").exists()
+
+
+def test_write_file_validation_errors(root):
+    tool = WriteFileTool(root)
+
+    res = tool.safe_run({"path": "a.txt"})
+    assert not res.ok
+    assert "参数校验失败" in res.error
+
+    res = tool.safe_run({"path": "a.txt", "content": "x", "mode": "delete"})
+    assert not res.ok
+    assert "参数校验失败" in res.error
+
+    res = tool.safe_run({"path": "a.txt", "content": 123})
+    assert not res.ok
+    assert "参数校验失败" in res.error
+
+
+# ------------------------------------------------------------ web adapters（fake crawler，不联网）
+
+
+class FakeCrawler:
+    def __init__(self) -> None:
+        self.weather_text = "晴 22°C，微风"
+        self.hot_text = "1. 热门视频"
+        self.money_text = "美元兑人民币：7.10\n日元兑人民币：0.048\nAu99.99：780.00"
+        self.raise_on: str | None = None
+        self.calls: list[tuple[str, ...]] = []
+
+    def weather(self, city: str) -> str:
+        self.calls.append(("weather", city))
+        if self.raise_on == "weather":
+            raise RuntimeError("net down")
+        return self.weather_text
+
+    def hot_news(self) -> str:
+        self.calls.append(("hot_news",))
+        if self.raise_on == "hot_news":
+            raise RuntimeError("net down")
+        return self.hot_text
+
+    def money(self) -> str:
+        self.calls.append(("money",))
+        if self.raise_on == "money":
+            raise RuntimeError("net down")
+        return self.money_text
+
+
+@pytest.fixture
+def fake_crawler(monkeypatch):
+    fake = FakeCrawler()
+    monkeypatch.setattr(web, "_crawler", lambda: fake)
+    return fake
+
+
+def test_get_weather_success_strips_city_and_uses_fake(fake_crawler):
+    res = GetWeatherTool().safe_run({"city": " 襄阳 "})
+    assert res.ok
+    assert "晴 22°C" in res.output
+    assert fake_crawler.calls == [("weather", "襄阳")]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "   ",
+        None,
+        "客人，很抱歉，暂时无法获取该城市天气。",
+        "wttr.in 获取失败",
+        "服务出现故障",
+        "<!DOCTYPE html><html><body>502 Bad Gateway</body></html>",
+    ],
+)
+def test_get_weather_converts_empty_failure_markers_and_html_to_error(
+    fake_crawler, text
+):
+    fake_crawler.weather_text = text
+    res = GetWeatherTool().safe_run({"city": "襄阳"})
+    assert not res.ok
+    assert res.error
+
+
+def test_get_weather_wraps_crawler_exception(fake_crawler):
+    fake_crawler.raise_on = "weather"
+    res = GetWeatherTool().safe_run({"city": "襄阳"})
+    assert not res.ok
+    assert "工具内部异常" in res.error
+    assert "net down" in res.error
+
+
+def test_get_weather_validation_errors_do_not_call_crawler(fake_crawler):
+    tool = GetWeatherTool()
+    for args in ({}, {"city": ""}, {"city": "x" * 31}, {"city": 123}):
+        res = tool.safe_run(args)
+        assert not res.ok
+        assert "参数校验失败" in res.error
+    assert fake_crawler.calls == []  # 校验没过就不该触发网络
+
+
+def test_hot_news_success_and_failure(fake_crawler):
+    res = HotNewsTool().safe_run({})
+    assert res.ok
+    assert "热门视频" in res.output
+
+    fake_crawler.hot_text = ""
+    res = HotNewsTool().safe_run({})
+    assert not res.ok
+    assert "空内容" in res.error
+
+    fake_crawler.hot_text = "暂时无法获取热榜"
+    res = HotNewsTool().safe_run({})
+    assert not res.ok
+    assert "暂时不可用" in res.error
+
+
+def test_market_quote_all_success_partial_and_all_failed(fake_crawler):
+    res = MarketQuoteTool().safe_run({})
+    assert res.ok
+    assert "Au99.99" in res.output
+
+    fake_crawler.money_text = (
+        "美元兑人民币：7.10\n日元兑人民币：获取失败\nAu99.99：780.00"
+    )
+    res = MarketQuoteTool().safe_run({})
+    assert res.ok  # 部分成功仍是成功，失败项留在原文里给模型看
+    assert "日元兑人民币：获取失败" in res.output
+
+    fake_crawler.money_text = (
+        "美元兑人民币：获取失败\n日元兑人民币：获取失败\nAu99.99：获取失败"
+    )
+    res = MarketQuoteTool().safe_run({})
+    assert not res.ok
+    assert "全部获取失败" in res.error
+
+    fake_crawler.money_text = "  "
+    res = MarketQuoteTool().safe_run({})
+    assert not res.ok
+    assert "空内容" in res.error
+
+
+def test_web_tools_are_read_only_and_never_need_confirmation():
+    for tool in (GetWeatherTool(), HotNewsTool(), MarketQuoteTool()):
+        assert tool.permission == "L1"
+        assert tool.requires_confirmation is False
+        assert tool.timeout > 0
