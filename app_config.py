@@ -27,8 +27,10 @@ CACHE_DIR = DATA_DIR / "cache"
 IMAGE_DIR = ROOT / "static" / "prep_png"
 TTS_OUTPUT_DIR = ROOT / "tts_output"
 VOSK_MODEL_DIR = ROOT / "vosk-model" / "vosk-model-small-cn-0.22"
+# 文件工具的沙箱根目录：Agent 只能读写这里（tools/impl/files.py 的边界）
+WORKSPACE_DIR = ROOT / "workspace"
 
-for _directory in (DATA_DIR, LOG_DIR, CACHE_DIR, TTS_OUTPUT_DIR):
+for _directory in (DATA_DIR, LOG_DIR, CACHE_DIR, TTS_OUTPUT_DIR, WORKSPACE_DIR):
     _directory.mkdir(parents=True, exist_ok=True)
 
 # ------------------------------------------------------------ 环境变量

@@ -14,6 +14,7 @@ venv/
 data/logs/
 data/cache/
 tts_output/
+workspace/
 *.log
 
 # 模型与权重
