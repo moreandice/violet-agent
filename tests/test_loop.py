@@ -13,6 +13,7 @@ import time
 import pytest
 from pydantic import BaseModel
 
+from agent.context import estimate_messages_tokens
 from agent.guard import MSG_MAX_STEPS, MSG_REPEAT, Guard
 from agent.loop import EMPTY_REPLY_TEXT, LLM_ERROR_TEXT, REJECTED_TEXT, AgentLoop
 from agent.trace import JsonlTrace
@@ -498,3 +499,70 @@ def test_guard_can_be_injected_explicitly():
     )
     assert loop.run("x").ok is True
     assert captured == [(0, "echo")]  # 收到的是「本次之前已消耗的次数」，不是 +1 之后的
+
+# ================================================================== 14. 上下文记忆
+
+
+def test_history_is_injected_between_system_and_current_task():
+    history = [
+        {"role": "user", "content": "上一问"},
+        {"role": "assistant", "content": "上一答"},
+        {"role": "system", "content": "不应混进历史"},
+        {"role": "tool", "tool_call_id": "x", "content": "不应混进历史"},
+        {"role": "assistant", "content": "半截工具轨迹", "tool_calls": [tool_call("echo", {})]},
+    ]
+    loop, llm, _ = make_loop(
+        [reply_text("本轮答复")],
+        system_prompt="系统人设",
+        history=history,
+    )
+    res = loop.run("当前任务")
+
+    assert res.ok is True
+    assert llm.requests[0]["messages"] == [
+        {"role": "system", "content": "系统人设"},
+        {"role": "user", "content": "上一问"},
+        {"role": "assistant", "content": "上一答"},
+        {"role": "user", "content": "当前任务"},
+    ]
+
+
+def test_context_is_trimmed_before_every_llm_call_without_breaking_tool_group():
+    history = [
+        {"role": "user", "content": "旧问题" * 200},
+        {"role": "assistant", "content": "旧回答" * 200},
+    ]
+    script = [reply_tool("echo", {"text": "hi"}), reply_text("完成")]
+    llm = ScriptedLLM(script)
+
+    expected_call = tool_call("echo", {"text": "hi"})
+    expected_call["id"] = "call_0_1"
+    assistant_with_call = {"role": "assistant", "content": "", "tool_calls": [expected_call]}
+    tool_reply = {"role": "tool", "tool_call_id": "call_0_1", "content": "echo:hi"}
+
+    system = {"role": "system", "content": "S"}
+    current_task = {"role": "user", "content": "当前任务"}
+    # 预算恰好够 system + 当前任务 + 本轮完整工具组，但装不下很长的旧历史
+    budget = estimate_messages_tokens(
+        [system, current_task, assistant_with_call, tool_reply]
+    )
+    loop = AgentLoop(
+        llm,
+        make_registry(),
+        system_prompt="S",
+        history=history,
+        context_budget=budget,
+    )
+
+    res = loop.run("当前任务")
+
+    assert res.ok is True and res.attempts == 1
+    # 第一次请求前已裁掉旧历史
+    assert llm.requests[0]["messages"] == [system, current_task]
+    # 第二次请求前再裁一次：本轮 assistant+tool 是完整一组，旧历史仍然不进上下文
+    assert llm.requests[1]["messages"] == [
+        system,
+        current_task,
+        assistant_with_call,
+        tool_reply,
+    ]

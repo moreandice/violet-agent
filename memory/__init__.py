@@ -1,11 +1,13 @@
-"""记忆层（第 3–4 周开始写，当前是空壳）。
+"""记忆层。
 
-计划中的文件（对应指导书 3.6 与 10.4）：
-    short_term.py  按 token 预算裁剪的对话缓冲（阈值 0.8 触发摘要）
-    long_term.py   SQLite + 向量检索的经验库
-    profile.py     用户偏好：称呼、常用口径、习惯
+当前实现（第 3 周第一步）：
+    short_term.py  最近 N 轮最终问答的短期对话记忆
 
-现在这个包里没有任何实现。
-第 0 周只做了一件事：把老的 `history[-8:]` 硬截断原样留在 core/llm_api.py，
-以便第 3 周重写时能做"改前 / 改后"的对照。
+后续计划：
+    long_term.py   SQLite FTS5 成功经验库
+    profile.py     用户偏好：称呼、常用目录、格式习惯
 """
+
+from memory.short_term import DEFAULT_MAX_TURNS, ShortTermMemory
+
+__all__ = ["DEFAULT_MAX_TURNS", "ShortTermMemory"]

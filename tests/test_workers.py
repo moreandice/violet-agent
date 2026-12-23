@@ -20,6 +20,7 @@ from PyQt6.QtWidgets import QMessageBox
 
 from agent.trace import AgentResult
 from eval.mock_llm import ScriptedLLM, reply_text, reply_tool
+from memory.short_term import ShortTermMemory
 from tools.base import BaseTool, ToolResult
 from tools.registry import ToolRegistry
 from ui.workers import AgentWorker, ConfirmBridge, _ConfirmEvent
@@ -242,3 +243,33 @@ def test_agent_worker_thread_delivers_signals_on_main_thread():
     assert receiver.result is not None and receiver.result.ok is True
     assert receiver.on_main == [True, True]
     assert app is not None
+
+
+def test_agent_worker_injects_short_term_history_as_a_snapshot():
+    memory = ShortTermMemory()
+    memory.add_turn("上一问", "上一答")
+    history = memory.messages()
+
+    llm = ScriptedLLM([reply_text("继续回答")])
+    worker = AgentWorker(
+        "继续追问",
+        system_prompt="你是测试助手",
+        history=history,
+        llm=llm,
+        registry=make_registry(EchoTool()),
+    )
+    # worker 构造时已做快照；调用方之后改原列表不应污染后台任务
+    history.clear()
+    history.append({"role": "user", "content": "脏数据"})
+
+    results: list[AgentResult] = []
+    worker.result_ready.connect(results.append)
+    worker.run()
+
+    assert len(results) == 1 and results[0].ok is True
+    assert llm.requests[0]["messages"] == [
+        {"role": "system", "content": "你是测试助手"},
+        {"role": "user", "content": "上一问"},
+        {"role": "assistant", "content": "上一答"},
+        {"role": "user", "content": "继续追问"},
+    ]

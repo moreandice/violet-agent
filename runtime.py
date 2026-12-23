@@ -3,8 +3,8 @@
 第 0 周只做搬运：原来散在 `main.py` 顶部的全局变量集中到这里，
 语义保持不变，方便 `ui/` 下的窗口模块互相引用而不产生循环导入。
 
-第 1 周之后的归宿（现在先别动）：
-- `history`      -> memory/short_term.py（带 token 预算的环形缓冲）
+第 1 周之后的归宿：
+- `history`      -> 旧链路 AIWorker 兼容保留；新 Agent 链路已改用 memory.short_term.ShortTermMemory，二者不混用
 - `is_sick`      -> Agent 状态机里的一个布尔位，由工具结果驱动
 - `IMG_*`        -> ui 层自己持有，不再让状态模块知道图片长什么样
 """

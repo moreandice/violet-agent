@@ -15,14 +15,16 @@ Qt 的规矩是「控件只能在主线程动」。因此这里分两块：
 
 from __future__ import annotations
 
+import copy
 import json
 import threading
-from typing import Any
+from typing import Any, Mapping, Sequence
 
 from PyQt6.QtCore import QObject, QThread, pyqtSignal
 from PyQt6.QtWidgets import QMessageBox, QWidget
 
 import runtime
+from agent.context import DEFAULT_CONTEXT_BUDGET
 from agent.guard import DEFAULT_MAX_STEPS, Guard
 from agent.loop import AgentLoop, ConfirmCallback
 from agent.trace import AgentResult, JsonlTrace, Step
@@ -135,6 +137,8 @@ class AgentWorker(QThread):
         task: str,
         *,
         system_prompt: str = "",
+        history: Sequence[Mapping[str, Any]] | None = None,
+        context_budget: int = DEFAULT_CONTEXT_BUDGET,
         bridge: ConfirmBridge | None = None,
         confirm: ConfirmCallback | None = None,
         llm: Any | None = None,
@@ -148,6 +152,9 @@ class AgentWorker(QThread):
         super().__init__(parent)
         self.task = task
         self._system_prompt = system_prompt
+        # 主线程传入后立刻做独立快照，避免工作线程运行期间被下一轮改写
+        self._history = copy.deepcopy(list(history or ()))
+        self._context_budget = context_budget
         self._bridge = bridge
         self._confirm = confirm
         self._llm = llm
@@ -174,6 +181,8 @@ class AgentWorker(QThread):
                 on_step=self._emit_step,
                 tracer=self._tracer,
                 system_prompt=self._system_prompt,
+                history=self._history,
+                context_budget=self._context_budget,
                 temperature=temperature,
                 max_steps=self._max_steps,
             )

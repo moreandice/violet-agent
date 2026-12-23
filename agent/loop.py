@@ -2,8 +2,9 @@
 
 对应指导书 3.4 / 第 2 周 · 里程碑 M2。整条链路：
 
-    messages = [system?, user(task)]
+    messages = [system?, ...short_term_history..., user(task)]
     while attempts < guard.max_steps:
+        messages = trim_by_budget(messages, budget=context_budget)  # 每次请求前成组裁剪
         resp = llm.chat(messages, tools=registry.schemas() or None)
         if not resp["tool_calls"]:                  → 出口 1：模型给出最终答复（正常收尾）
         messages.append(assistant 带 tool_calls)    # 必须原样入历史，否则下一轮 400
@@ -36,6 +37,7 @@ import json
 import time
 from typing import Any, Callable, Mapping, Sequence
 
+from agent.context import DEFAULT_CONTEXT_BUDGET, trim_by_budget
 from agent.guard import DEFAULT_MAX_STEPS, MSG_MAX_STEPS, Guard, call_signature
 from agent.trace import AgentResult, JsonlTrace, Step, StepStatus
 from core.logging_setup import logger
@@ -104,6 +106,29 @@ def _tool_message(call: Mapping[str, Any], step: Step) -> dict[str, Any]:
     return {"role": "tool", "tool_call_id": str(call.get("id") or ""), "content": step.result}
 
 
+def _normalize_history(history: Sequence[Mapping[str, Any]] | None) -> list[dict[str, str]]:
+    """只接收文本版 user/assistant 历史，过滤掉 system / tool 轨迹 / 空消息。
+
+    短期记忆只保存最终问答；万一调用方传入中间 tool 轨迹，也不能直接拼进新任务，
+    否则可能缺少配对的 ``tool`` 消息而破坏协议。这里做一道入口净化。
+    """
+    cleaned: list[dict[str, str]] = []
+    for item in history or ():
+        if not isinstance(item, Mapping):
+            continue
+        role = item.get("role")
+        content = item.get("content")
+        if role not in ("user", "assistant") or not isinstance(content, str):
+            continue
+        if role == "assistant" and item.get("tool_calls"):
+            continue
+        text = content.strip()
+        if not text:
+            continue
+        cleaned.append({"role": role, "content": text})
+    return cleaned
+
+
 def _merge_usage(total: dict[str, Any], part: Any) -> dict[str, Any]:
     """把这一轮的 usage 累加进总数（缺字段 / 非数值一律忽略，不让脏数据带崩循环）。"""
     if not isinstance(part, Mapping):
@@ -117,8 +142,8 @@ def _merge_usage(total: dict[str, Any], part: Any) -> dict[str, Any]:
 
 
 class AgentLoop:
-    """ReAct 主循环。**无跨任务状态**：每次 ``run(task)`` 的 messages/steps/attempts 都是局部变量，
-    同一个实例可以反复跑；换任务不需要重置任何东西。
+    """ReAct 主循环。每次 ``run(task)`` 的 messages/steps/attempts 都是局部变量；
+    跨任务上下文只来自构造时传入的 ``history`` 快照，不在实例里偷偷累积状态。
     """
 
     def __init__(
@@ -131,6 +156,8 @@ class AgentLoop:
         on_step: StepCallback | None = None,
         tracer: JsonlTrace | None = None,
         system_prompt: str = "",
+        history: Sequence[Mapping[str, Any]] | None = None,
+        context_budget: int = DEFAULT_CONTEXT_BUDGET,
         model: str = "",
         temperature: float | None = None,
         max_steps: int = DEFAULT_MAX_STEPS,
@@ -145,6 +172,8 @@ class AgentLoop:
             on_step: 每记完一条 Step 就回调一次（给 UI 侧栏用）；回调里抛异常会被吞掉并记日志。
             tracer: ``JsonlTrace``；传了才落盘（测试里不传 → 不写文件、不碰磁盘）。
             system_prompt: 非空时作为第一条 system 消息；空串则消息列表直接从 user 开始。
+            history: 短期记忆快照（仅最终 user/assistant 文本）；插在 system 与当前任务之间。
+            context_budget: 每次调用模型前的上下文粗估 token 预算，裁剪时工具调用组不拆开。
             model / temperature: 原样写进 ``AgentResult``，给 trace / 评测做对照。
             max_steps: 仅在 ``guard`` 为 None 时用来构造默认 Guard。
             message_limit: 回填给模型的单条工具结果字数上限（``ToolResult.to_message`` 的 clip）。
@@ -156,6 +185,8 @@ class AgentLoop:
         self.on_step = on_step
         self.tracer = tracer
         self.system_prompt = system_prompt
+        self.history = _normalize_history(history)
+        self.context_budget = int(context_budget)
         self.model = model or str(getattr(llm, "model", "") or "")
         self.temperature = temperature
         self.message_limit = message_limit
@@ -169,6 +200,8 @@ class AgentLoop:
         messages: list[dict[str, Any]] = []
         if self.system_prompt:
             messages.append({"role": "system", "content": self.system_prompt})
+        for item in self.history:
+            messages.append(dict(item))
         messages.append({"role": "user", "content": task})
 
         steps: list[Step] = []
@@ -179,6 +212,8 @@ class AgentLoop:
         tools = self.registry.schemas() or None
 
         while attempts < self.guard.max_steps:
+            # 每轮请求前都裁剪：历史轮次和本轮 tool 轨迹都可能把上下文撑爆
+            messages = trim_by_budget(messages, budget=self.context_budget)
             try:
                 resp = self.llm.chat(messages, tools=tools)
             except Exception as err:  # 断网 / 超时重试后仍失败 / 网关报错
