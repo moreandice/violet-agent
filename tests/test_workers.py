@@ -20,6 +20,7 @@ from PyQt6.QtWidgets import QMessageBox
 
 from agent.trace import AgentResult
 from eval.mock_llm import ScriptedLLM, reply_text, reply_tool
+from memory.long_term import LongTermMemory
 from memory.short_term import ShortTermMemory
 from tools.base import BaseTool, ToolResult
 from tools.registry import ToolRegistry
@@ -273,3 +274,27 @@ def test_agent_worker_injects_short_term_history_as_a_snapshot():
         {"role": "assistant", "content": "上一答"},
         {"role": "user", "content": "继续追问"},
     ]
+
+def test_agent_worker_forwards_long_term_memory_to_the_loop(tmp_path):
+    mem = LongTermMemory(tmp_path / "memory.db")
+    try:
+        mem.set_profile("称呼", "小明")
+        llm = ScriptedLLM([reply_text("收到")])
+        worker = AgentWorker(
+            "你好",
+            system_prompt="你是测试助手",
+            memory=mem,
+            llm=llm,
+            registry=make_registry(EchoTool()),
+        )
+        results: list[AgentResult] = []
+        worker.result_ready.connect(results.append)
+
+        worker.run()
+
+        assert len(results) == 1 and results[0].ok is True
+        system = llm.requests[0]["messages"][0]["content"]
+        assert system.startswith("你是测试助手")
+        assert "称呼=小明" in system
+    finally:
+        mem.close()

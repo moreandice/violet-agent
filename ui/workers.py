@@ -123,7 +123,7 @@ class AgentWorker(QThread):
     - ``result_ready(object)``：任务结束发 ``AgentResult``（可能是 ok=False）；
     - ``error_ready(str)``：工作线程自身兜底异常（例如配置缺失）。
 
-    依赖注入：``llm`` / ``registry`` / ``confirm`` / ``tracer`` 都可传入，
+    依赖注入：``llm`` / ``registry`` / ``confirm`` / ``tracer`` / ``memory`` 都可传入，
     测试时用 ``ScriptedLLM`` + 假注册表，上线时默认 ``LLMClient.from_config()``
     + ``build_registry()`` + ``ConfirmBridge.ask``。
     """
@@ -139,6 +139,7 @@ class AgentWorker(QThread):
         system_prompt: str = "",
         history: Sequence[Mapping[str, Any]] | None = None,
         context_budget: int = DEFAULT_CONTEXT_BUDGET,
+        memory: Any | None = None,
         bridge: ConfirmBridge | None = None,
         confirm: ConfirmCallback | None = None,
         llm: Any | None = None,
@@ -155,6 +156,8 @@ class AgentWorker(QThread):
         # 主线程传入后立刻做独立快照，避免工作线程运行期间被下一轮改写
         self._history = copy.deepcopy(list(history or ()))
         self._context_budget = context_budget
+        # 长期记忆（SQLite）：连接自带锁且 check_same_thread=False，可在工作线程直接读写
+        self._memory = memory
         self._bridge = bridge
         self._confirm = confirm
         self._llm = llm
@@ -183,6 +186,7 @@ class AgentWorker(QThread):
                 system_prompt=self._system_prompt,
                 history=self._history,
                 context_budget=self._context_budget,
+                memory=self._memory,
                 temperature=temperature,
                 max_steps=self._max_steps,
             )

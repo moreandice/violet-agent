@@ -29,6 +29,7 @@ from agent.trace import AgentResult, JsonlTrace
 from core.logging_setup import logger
 from core.tts import check_api, speak, translate_for_tts
 import core.tts as tts_mod
+from memory.long_term import LongTermMemory
 from memory.short_term import ShortTermMemory
 from ui.workers import AgentWorker, ConfirmBridge
 from voice_input import start_listening, voice_input_async
@@ -144,6 +145,12 @@ class ChatWindow(QMainWindow):
         self._pending_task = ""
         # 新 Agent 链路自己的短期记忆：只保存最近成功的最终问答，不与 runtime.history 混用
         self._memory = ShortTermMemory()
+        # 长期记忆（SQLite 画像 + FTS5 经验库）：默认 data/memory.db；初始化失败就按无记忆运行
+        try:
+            self._long_term: LongTermMemory | None = LongTermMemory()
+        except Exception as err:  # 库文件损坏 / 无权限：不能让主窗口起不来
+            logger.warning(f"[chat] 长期记忆初始化失败，本次按无记忆运行: {err}")
+            self._long_term = None
         # 两者都必须在主线程创建：bridge 的槽要在主线程弹窗
         self._bridge = ConfirmBridge(self)
         self._tracer = JsonlTrace()
@@ -358,6 +365,7 @@ class ChatWindow(QMainWindow):
             user_text,
             system_prompt=runtime.get_full_prompt(),
             history=self._memory.messages(),
+            memory=self._long_term,
             bridge=self._bridge,
             tracer=self._tracer,
         )

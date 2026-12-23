@@ -64,6 +64,8 @@ PARSE_ERROR_TEXT = (
 )
 TRUNCATED_HINT = "（本轮 finish_reason=length，输出被截断，请把参数写短一些。）"
 UNKNOWN_TOOL_TEXT = "[未知工具] 没有名为「{name}」的工具。可用工具：{available}。请只从这些工具里选择。"
+#: 长期记忆召回块挂在 system 末尾时的标题（让模型知道这只是一份参考）
+MEMORY_SECTION_TITLE = "## 长期记忆（自动召回，仅供参考；与当前任务无关请忽略）"
 
 ConfirmCallback = Callable[[str, dict[str, Any]], bool]
 StepCallback = Callable[[Step], None]
@@ -158,6 +160,7 @@ class AgentLoop:
         system_prompt: str = "",
         history: Sequence[Mapping[str, Any]] | None = None,
         context_budget: int = DEFAULT_CONTEXT_BUDGET,
+        memory: Any | None = None,
         model: str = "",
         temperature: float | None = None,
         max_steps: int = DEFAULT_MAX_STEPS,
@@ -174,6 +177,9 @@ class AgentLoop:
             system_prompt: 非空时作为第一条 system 消息；空串则消息列表直接从 user 开始。
             history: 短期记忆快照（仅最终 user/assistant 文本）；插在 system 与当前任务之间。
             context_budget: 每次调用模型前的上下文粗估 token 预算，裁剪时工具调用组不拆开。
+            memory: 长期记忆（鸭子类型，如 ``memory.long_term.LongTermMemory``）：任务开始前
+                ``build_context(task)`` 拼进 system，任务结束后 ``remember(task, trace, ok)``；
+                不传则行为与没有记忆时完全一致。记忆读写抛异常只会记日志，不影响任务本身。
             model / temperature: 原样写进 ``AgentResult``，给 trace / 评测做对照。
             max_steps: 仅在 ``guard`` 为 None 时用来构造默认 Guard。
             message_limit: 回填给模型的单条工具结果字数上限（``ToolResult.to_message`` 的 clip）。
@@ -190,6 +196,7 @@ class AgentLoop:
         self.model = model or str(getattr(llm, "model", "") or "")
         self.temperature = temperature
         self.message_limit = message_limit
+        self.memory = memory
 
     # ------------------------------------------------------------ 主循环
 
@@ -198,8 +205,9 @@ class AgentLoop:
         started = time.perf_counter()
 
         messages: list[dict[str, Any]] = []
-        if self.system_prompt:
-            messages.append({"role": "system", "content": self.system_prompt})
+        system_content = self._system_content(task)
+        if system_content:
+            messages.append({"role": "system", "content": system_content})
         for item in self.history:
             messages.append(dict(item))
         messages.append({"role": "user", "content": task})
@@ -270,7 +278,30 @@ class AgentLoop:
             error=error,
         )
         self._write_trace(task, result)
+        if self.memory is not None:
+            try:
+                self.memory.remember(task, result.trace, result.ok)
+            except Exception:  # 记忆是加分项：写失败不能把已经跑完的任务变成失败
+                logger.exception("[loop] 写入长期记忆失败，已忽略")
         return result
+
+    def _system_content(self, task: str) -> str:
+        """system = 原 system_prompt + 长期记忆召回块（画像 + 相关经验，可能为空）。
+
+        记忆块挂 system 而不是伪造一条 user 消息：system 会被 trim_by_budget 钉住，
+        也不会打乱「最后一条 user 就是当前任务」的约定。
+        """
+        memory_block = ""
+        if self.memory is not None:
+            try:
+                memory_block = str(self.memory.build_context(task) or "").strip()
+            except Exception:  # 库损坏 / 权限问题等：记日志并当作没有记忆，任务照常跑
+                logger.exception("[loop] 长期记忆召回失败，已忽略")
+        if not memory_block:
+            return self.system_prompt
+        if self.system_prompt:
+            return f"{self.system_prompt}\n\n{MEMORY_SECTION_TITLE}\n{memory_block}"
+        return f"{MEMORY_SECTION_TITLE}\n{memory_block}"
 
     # ------------------------------------------------------------ 单次工具尝试
 

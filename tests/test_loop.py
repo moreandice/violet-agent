@@ -15,8 +15,15 @@ from pydantic import BaseModel
 
 from agent.context import estimate_messages_tokens
 from agent.guard import MSG_MAX_STEPS, MSG_REPEAT, Guard
-from agent.loop import EMPTY_REPLY_TEXT, LLM_ERROR_TEXT, REJECTED_TEXT, AgentLoop
-from agent.trace import JsonlTrace
+from agent.loop import (
+    EMPTY_REPLY_TEXT,
+    LLM_ERROR_TEXT,
+    MEMORY_SECTION_TITLE,
+    REJECTED_TEXT,
+    AgentLoop,
+)
+from agent.trace import JsonlTrace, Step
+from memory.long_term import LongTermMemory
 from eval.mock_llm import ScriptedLLM, reply, reply_text, reply_tool, tool_call
 from tools.base import BaseTool, ToolResult
 from tools.registry import ToolRegistry
@@ -566,3 +573,115 @@ def test_context_is_trimmed_before_every_llm_call_without_breaking_tool_group():
         assistant_with_call,
         tool_reply,
     ]
+
+# ================================================================== 15. 长期记忆（SQLite FTS5）
+
+
+class BrokenMemory:
+    """模拟数据库坏了：两个方法都抛异常，循环必须当作「没有记忆」继续跑。"""
+
+    def build_context(self, query):
+        raise RuntimeError("memory boom")
+
+    def remember(self, task, trace, ok):
+        raise RuntimeError("memory boom")
+
+
+def test_long_term_memory_injects_profile_and_experience_into_system(tmp_path):
+    mem = LongTermMemory(tmp_path / "memory.db")
+    try:
+        mem.set_profile("称呼", "小明")
+        mem.remember(
+            "查一下襄阳今天的天气",
+            [
+                Step(idx=0, tool="get_weather", args={"city": "襄阳"}, status="ok", result="晴"),
+                Step(idx=1, tool="format_answer", args={"style": "short"}, status="ok", result="ok"),
+            ],
+            True,
+        )
+        llm = ScriptedLLM(
+            [
+                reply_tool("echo", {"text": "第一步"}),
+                reply_tool("echo", {"text": "第二步"}),
+                reply_text("完成"),
+            ]
+        )
+        loop = AgentLoop(llm, make_registry(), system_prompt="你是助手。", memory=mem)
+
+        res = loop.run("襄阳天气怎么样")
+
+        assert res.ok is True and res.attempts == 2
+        system = llm.requests[0]["messages"][0]
+        assert system["role"] == "system"
+        assert system["content"].startswith("你是助手。\n\n" + MEMORY_SECTION_TITLE)
+        assert "称呼=小明" in system["content"]
+        assert "历史任务：查一下襄阳今天的天气" in system["content"]
+        assert "get_weather" in system["content"]
+        # 记忆块挂在 system 里，不伪造 user 消息：当前任务仍是唯一一条 user
+        assert [m["role"] for m in llm.requests[0]["messages"]].count("user") == 1
+
+        # 本次「两步都成功」也写进了经验库：原有 1 条 + 新增 1 条
+        assert mem.count() == 2
+        hits = mem.search("襄阳天气怎么样", limit=5)
+        assert any(h["steps"].startswith('echo({"text":"第一步"})') for h in hits)
+    finally:
+        mem.close()
+
+
+def test_memory_block_alone_becomes_the_system_message_when_no_prompt(tmp_path):
+    mem = LongTermMemory(tmp_path / "memory.db")
+    try:
+        mem.set_profile("称呼", "小明")
+        llm = ScriptedLLM([reply_text("你好，小明")])
+        loop = AgentLoop(llm, make_registry(), memory=mem)
+
+        assert loop.run("你好").ok is True
+
+        first = llm.requests[0]["messages"][0]
+        assert first["role"] == "system"
+        assert first["content"].startswith(MEMORY_SECTION_TITLE)
+        assert "称呼=小明" in first["content"]
+    finally:
+        mem.close()
+
+
+def test_failed_task_is_not_written_to_experience(tmp_path):
+    mem = LongTermMemory(tmp_path / "memory.db")
+    try:
+        loop = AgentLoop(ScriptedLLM([reply_text("")]), make_registry(), memory=mem)
+        res = loop.run("你好")
+        assert res.ok is False
+        assert mem.count() == 0
+    finally:
+        mem.close()
+
+
+def test_single_step_success_is_not_written_to_experience(tmp_path):
+    mem = LongTermMemory(tmp_path / "memory.db")
+    try:
+        loop = AgentLoop(
+            ScriptedLLM([reply_tool("echo", {"text": "hi"}), reply_text("完成")]),
+            make_registry(),
+            memory=mem,
+        )
+        assert loop.run("回显一下").ok is True
+        assert mem.count() == 0  # 单步查询没有提炼价值
+    finally:
+        mem.close()
+
+
+def test_broken_memory_is_ignored_and_never_breaks_the_task():
+    llm = ScriptedLLM(
+        [
+            reply_tool("echo", {"text": "a"}),
+            reply_tool("echo", {"text": "b"}),
+            reply_text("照常回答"),
+        ]
+    )
+    loop = AgentLoop(llm, make_registry(), system_prompt="你是助手。", memory=BrokenMemory())
+
+    res = loop.run("你好")
+
+    assert res.ok is True and res.answer == "照常回答"
+    # 召回失败 → system 原样，不残留空行或标题
+    assert llm.requests[0]["messages"][0] == {"role": "system", "content": "你是助手。"}
