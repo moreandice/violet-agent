@@ -3,9 +3,13 @@
 已实现：
     trace.py   Step / AgentResult / JsonlTrace（JSONL 归档，字段满足评测可复现要求）
     guard.py   三层防护之二：步数熔断 + 重复调用检测（纯判断，无状态，离线可测）
+    loop.py    ReAct 主循环：思考 → 选工具 → 执行 → 观察 → 再思考，直到给出答复。
+               三个出口：1) 模型给出最终答复；2) 步数熔断；3) 模型调用失败/空回复。
+               _handle 五步：Guard 防护 → 解析参数 → 查工具 → L3 二次确认（fail-safe 默认拒绝）
+               → safe_run 执行。任何分支都产出一个 Step 并按同一 tool_call_id 回填给模型。
 
 计划中（对应指导书 3.4）：
-    loop.py    ReAct 主循环：思考 → 选工具 → 执行 → 观察 → 再思考，直到给出答复
-               （第三层防护「L3 二次确认」也在 loop._handle 里：它要弹窗、要等主线程）
-    state.py   单次任务的状态对象（目标、步骤记录、中间结果）——等 loop.py 写出来再决定要不要抽
+    context.py  trim_by_budget：按组裁剪历史消息，控制上下文长度
+    memory.py   SQLite + FTS5 长期记忆
+    state.py    单次任务的状态对象——loop.py 已用局部变量承载，是否抽取看后续需要
 """
