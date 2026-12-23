@@ -24,6 +24,7 @@ from agent.loop import (
 )
 from agent.trace import JsonlTrace, Step
 from memory.long_term import LongTermMemory
+from memory.reflection import SYSTEM_PROMPT, FailureReflector, ReflectionStore
 from eval.mock_llm import ScriptedLLM, reply, reply_text, reply_tool, tool_call
 from tools.base import BaseTool, ToolResult
 from tools.registry import ToolRegistry
@@ -685,3 +686,96 @@ def test_broken_memory_is_ignored_and_never_breaks_the_task():
     assert res.ok is True and res.answer == "照常回答"
     # 召回失败 → system 原样，不残留空行或标题
     assert llm.requests[0]["messages"][0] == {"role": "system", "content": "你是助手。"}
+
+
+# ================================================================== 16. 失败反思（注入 reflector）
+
+
+class RecordingReflector:
+    """假反思器：只记录被调用的 `(task, result)`，不碰模型也不碰数据库。"""
+
+    def __init__(self, boom: bool = False) -> None:
+        self.calls: list[tuple[str, AgentResult]] = []
+        self.boom = boom
+
+    def reflect(self, task, result):
+        self.calls.append((task, result))
+        if self.boom:
+            raise RuntimeError("reflect boom")
+        return None
+
+
+def test_failed_task_triggers_exactly_one_reflection_with_the_failed_result():
+    reflector = RecordingReflector()
+    loop, llm, _ = make_loop([reply_text("")], reflector=reflector)
+
+    res = loop.run("说点什么")
+
+    assert res.ok is False and res.answer == EMPTY_REPLY_TEXT
+    assert len(reflector.calls) == 1
+    task, seen = reflector.calls[0]
+    assert task == "说点什么"
+    assert seen is res  # 复盘看到的正是最终要返回给用户的那个 AgentResult
+    assert llm.call_count == 1  # 假反思器不额外调模型
+
+
+def test_successful_task_never_triggers_reflection():
+    reflector = RecordingReflector()
+    loop, _, _ = make_loop(
+        [reply_tool("echo", {"text": "hi"}), reply_text("完成")], reflector=reflector
+    )
+
+    assert loop.run("回显一下").ok is True
+    assert reflector.calls == []  # 成功任务有经验库可写，不需要复盘
+
+
+def test_broken_reflector_never_changes_the_failed_result():
+    reflector = RecordingReflector(boom=True)
+    loop, _, _ = make_loop([reply_text("")], reflector=reflector)
+
+    res = loop.run("说点什么")  # 不让异常逃出 run()
+
+    assert res.ok is False and res.answer == EMPTY_REPLY_TEXT
+    assert "空回复" in res.error
+    assert len(reflector.calls) == 1
+
+
+def test_no_reflector_means_no_reflection_at_all():
+    loop, _, _ = make_loop([reply_text("")])
+
+    assert loop.reflector is None
+    assert loop.run("说点什么").ok is False
+
+
+def test_failure_reflector_end_to_end_writes_a_failure_case(tmp_path):
+    db = tmp_path / "memory.db"
+    with ReflectionStore(db) as store:
+        llm = ScriptedLLM(
+            [
+                reply_text(""),  # 第 1 回合（主流程）：模型空回复 → 任务失败
+                reply_text(
+                    '{"category": "loop_or_limit", "reason": "模型空回复，提示词里应强调必须给答复"}'
+                ),  # 第 2 回合（复盘）：只回一个 JSON
+            ]
+        )
+        loop = AgentLoop(
+            llm, make_registry(), system_prompt="你是助手。", reflector=FailureReflector(llm, store)
+        )
+
+        res = loop.run("说点什么")
+
+        assert res.ok is False
+        assert llm.call_count == 2  # 主流程 1 次 + 复盘 1 次
+        assert store.count() == 1
+        row = store.recent()[0]
+        assert row["task"] == "说点什么"
+        assert row["category"] == "loop_or_limit"
+        assert "模型空回复" in row["reason"]
+
+        # 复盘请求：不带工具（不是在做任务），system 是复盘提示词，user 是任务 + 失败轨迹
+        review = llm.requests[1]
+        assert review["tools"] is None
+        assert review["messages"][0] == {"role": "system", "content": SYSTEM_PROMPT}
+        assert "【任务】说点什么" in review["messages"][1]["content"]
+        # 主流程那次请求才是带工具的
+        assert llm.requests[0]["tools"] is not None

@@ -30,6 +30,7 @@ from agent.loop import AgentLoop, ConfirmCallback
 from agent.trace import AgentResult, JsonlTrace, Step
 from core.logging_setup import logger
 from llm.client import LLMClient
+from memory.reflection import FailureReflector
 from tools.impl import build_registry
 from tools.registry import ToolRegistry
 
@@ -140,6 +141,7 @@ class AgentWorker(QThread):
         history: Sequence[Mapping[str, Any]] | None = None,
         context_budget: int = DEFAULT_CONTEXT_BUDGET,
         memory: Any | None = None,
+        reflection: Any | None = None,
         bridge: ConfirmBridge | None = None,
         confirm: ConfirmCallback | None = None,
         llm: Any | None = None,
@@ -158,6 +160,8 @@ class AgentWorker(QThread):
         self._context_budget = context_budget
         # 长期记忆（SQLite）：连接自带锁且 check_same_thread=False，可在工作线程直接读写
         self._memory = memory
+        # 失败案例表（SQLite）：任务失败后由 FailureReflector 用同一个 llm 复盘一次并落库
+        self._reflection = reflection
         self._bridge = bridge
         self._confirm = confirm
         self._llm = llm
@@ -175,6 +179,11 @@ class AgentWorker(QThread):
             if temperature is None:
                 temperature = getattr(llm, "temperature", None)
             confirm = self._bridge.ask if self._bridge is not None else self._confirm
+            reflector = (
+                FailureReflector(llm, self._reflection)
+                if self._reflection is not None
+                else None
+            )
 
             loop = AgentLoop(
                 llm,
@@ -187,6 +196,7 @@ class AgentWorker(QThread):
                 history=self._history,
                 context_budget=self._context_budget,
                 memory=self._memory,
+                reflector=reflector,
                 temperature=temperature,
                 max_steps=self._max_steps,
             )

@@ -161,6 +161,7 @@ class AgentLoop:
         history: Sequence[Mapping[str, Any]] | None = None,
         context_budget: int = DEFAULT_CONTEXT_BUDGET,
         memory: Any | None = None,
+        reflector: Any | None = None,
         model: str = "",
         temperature: float | None = None,
         max_steps: int = DEFAULT_MAX_STEPS,
@@ -180,6 +181,9 @@ class AgentLoop:
             memory: 长期记忆（鸭子类型，如 ``memory.long_term.LongTermMemory``）：任务开始前
                 ``build_context(task)`` 拼进 system，任务结束后 ``remember(task, trace, ok)``；
                 不传则行为与没有记忆时完全一致。记忆读写抛异常只会记日志，不影响任务本身。
+            reflector: 失败反思器（鸭子类型，如 ``memory.reflection.FailureReflector``）：仅在
+                ``result.ok is False`` 时调一次 ``reflect(task, result)`` 写入失败案例表
+                （只用于改进工具描述与评测集，不进提示词）；异常同样只记日志。
             model / temperature: 原样写进 ``AgentResult``，给 trace / 评测做对照。
             max_steps: 仅在 ``guard`` 为 None 时用来构造默认 Guard。
             message_limit: 回填给模型的单条工具结果字数上限（``ToolResult.to_message`` 的 clip）。
@@ -197,6 +201,7 @@ class AgentLoop:
         self.temperature = temperature
         self.message_limit = message_limit
         self.memory = memory
+        self.reflector = reflector
 
     # ------------------------------------------------------------ 主循环
 
@@ -283,6 +288,11 @@ class AgentLoop:
                 self.memory.remember(task, result.trace, result.ok)
             except Exception:  # 记忆是加分项：写失败不能把已经跑完的任务变成失败
                 logger.exception("[loop] 写入长期记忆失败，已忽略")
+        if self.reflector is not None and not result.ok:
+            try:
+                self.reflector.reflect(task, result)
+            except Exception:  # 反思只是改进材料：再失败也不能影响本次结果
+                logger.exception("[loop] 失败反思异常，已忽略")
         return result
 
     def _system_content(self, task: str) -> str:

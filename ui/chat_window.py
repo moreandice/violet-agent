@@ -30,6 +30,7 @@ from core.logging_setup import logger
 from core.tts import check_api, speak, translate_for_tts
 import core.tts as tts_mod
 from memory.long_term import LongTermMemory
+from memory.reflection import ReflectionStore
 from memory.short_term import ShortTermMemory
 from ui.workers import AgentWorker, ConfirmBridge
 from voice_input import start_listening, voice_input_async
@@ -151,6 +152,12 @@ class ChatWindow(QMainWindow):
         except Exception as err:  # 库文件损坏 / 无权限：不能让主窗口起不来
             logger.warning(f"[chat] 长期记忆初始化失败，本次按无记忆运行: {err}")
             self._long_term = None
+        # 失败案例表（与长期记忆同库 data/memory.db）：任务失败后复盘用，不进提示词
+        try:
+            self._reflection: ReflectionStore | None = ReflectionStore()
+        except Exception as err:
+            logger.warning(f"[chat] 失败案例表初始化失败，本次不做失败复盘: {err}")
+            self._reflection = None
         # 两者都必须在主线程创建：bridge 的槽要在主线程弹窗
         self._bridge = ConfirmBridge(self)
         self._tracer = JsonlTrace()
@@ -366,6 +373,7 @@ class ChatWindow(QMainWindow):
             system_prompt=runtime.get_full_prompt(),
             history=self._memory.messages(),
             memory=self._long_term,
+            reflection=self._reflection,
             bridge=self._bridge,
             tracer=self._tracer,
         )

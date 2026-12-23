@@ -21,6 +21,7 @@ from PyQt6.QtWidgets import QMessageBox
 from agent.trace import AgentResult
 from eval.mock_llm import ScriptedLLM, reply_text, reply_tool
 from memory.long_term import LongTermMemory
+from memory.reflection import ReflectionStore
 from memory.short_term import ShortTermMemory
 from tools.base import BaseTool, ToolResult
 from tools.registry import ToolRegistry
@@ -298,3 +299,64 @@ def test_agent_worker_forwards_long_term_memory_to_the_loop(tmp_path):
         assert "称呼=小明" in system
     finally:
         mem.close()
+
+
+def test_agent_worker_reflects_a_failed_task_into_the_reflection_store(tmp_path):
+    with ReflectionStore(tmp_path / "memory.db") as store:
+        llm = ScriptedLLM(
+            [
+                reply_text(""),  # 第 1 回合（主流程）：空回复 → 任务失败
+                reply_text('{"category": "loop_or_limit", "reason": "模型空回复"}'),  # 第 2 回合（复盘）
+            ]
+        )
+        worker = AgentWorker(
+            "说点什么",
+            system_prompt="你是测试助手",
+            reflection=store,
+            llm=llm,
+            registry=make_registry(EchoTool()),
+        )
+        results: list[AgentResult] = []
+        worker.result_ready.connect(results.append)
+
+        worker.run()
+
+        assert len(results) == 1 and results[0].ok is False
+        assert llm.call_count == 2  # 主流程 1 次 + 复盘 1 次
+        assert store.count() == 1
+        row = store.recent()[0]
+        assert row["task"] == "说点什么"
+        assert row["category"] == "loop_or_limit"
+        # 复盘请求不带工具：它不是在替用户干活，只是在写事故报告
+        assert llm.requests[1]["tools"] is None
+
+
+def test_agent_worker_does_not_reflect_successful_tasks(tmp_path):
+    with ReflectionStore(tmp_path / "memory.db") as store:
+        llm = ScriptedLLM([reply_tool("echo", {"text": "hi"}), reply_text("回显完成")])
+        worker = AgentWorker(
+            "回显 hi",
+            reflection=store,
+            llm=llm,
+            registry=make_registry(EchoTool()),
+        )
+        results: list[AgentResult] = []
+        worker.result_ready.connect(results.append)
+
+        worker.run()
+
+        assert len(results) == 1 and results[0].ok is True
+        assert llm.call_count == 2  # 只有主流程的两回合，没有额外复盘调用
+        assert store.count() == 0
+
+
+def test_agent_worker_without_reflection_store_never_calls_back_for_review():
+    llm = ScriptedLLM([reply_text("")])  # 只备了 1 回合：若还有第 2 次 chat 会直接报错
+    worker = AgentWorker("说点什么", llm=llm, registry=make_registry(EchoTool()))
+    results: list[AgentResult] = []
+    worker.result_ready.connect(results.append)
+
+    worker.run()
+
+    assert len(results) == 1 and results[0].ok is False
+    assert llm.call_count == 1  # 默认不接失败案例表 = 不复盘
