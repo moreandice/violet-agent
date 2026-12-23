@@ -6,7 +6,7 @@
 
 - mascot_window.py  桌面立绘，负责拖拽、状态切换、天气联动
 - chat_window.py    输入框 + 回复区 + 聊天记录窗
-- workers.py        把阻塞的模型调用丢到 QThread，结果用信号回主线程
+- workers.py        AgentWorker(QThread) 跑 ReAct 循环 + ConfirmBridge 主线程确认框
 """
 
 from __future__ import annotations
@@ -18,6 +18,8 @@ _EXPORTS = {
     "ChatWindow": "ui.chat_window",
     "DesktopMascot": "ui.mascot_window",
     "AIWorker": "ui.workers",
+    "AgentWorker": "ui.workers",
+    "ConfirmBridge": "ui.workers",
 }
 
 __all__ = list(_EXPORTS)

@@ -43,6 +43,20 @@ def main() -> int:
     print("placeholder:", chat.input_box.placeholderText())
     print("history_visible:", chat.history_win.isVisible())
 
+    # 侧栏渲染验收：五种 Step 状态都必须能显示（走 ChatWindow 的槽，验证路由）
+    demo_steps = [
+        {"idx": 0, "tool": "get_weather", "args": {"city": "襄阳"}, "status": "ok", "elapsed": 0.12, "result": "襄阳今天晴"},
+        {"idx": 1, "tool": "read_file", "args": {"path": "a.txt"}, "status": "error", "elapsed": 0.01, "result": "[工具执行失败] 文件不存在"},
+        {"idx": 2, "tool": "echo", "args": {}, "status": "blocked", "result": "连续重复相同调用，已中断。"},
+        {"idx": 3, "tool": "write_file", "args": {"path": "a.txt"}, "status": "rejected", "result": "[已取消] 用户拒绝了此操作"},
+        {"idx": 4, "tool": "read_file", "args": {}, "status": "parse_error", "result": "[参数解析错误] arguments 不是合法 JSON"},
+    ]
+    for step in demo_steps:
+        chat._on_step(step)
+    plain = chat.history_win.text_display.toPlainText()
+    missing = [s for s in ("ok", "error", "blocked", "rejected", "parse_error") if s not in plain]
+    print("step_statuses:", "OK" if not missing else f"MISSING {missing}")
+
     import runtime
 
     print("is_sick:", runtime.is_sick, "| tts_lang:", runtime.tts_lang, "| paused:", runtime.paused)
@@ -53,7 +67,7 @@ def main() -> int:
     mascot.close()
     print("CLOSED OK")
 
-    ok = all(not v.isNull() for v in pixmaps.values())
+    ok = all(not v.isNull() for v in pixmaps.values()) and not missing
     return 0 if ok else 2
 
 

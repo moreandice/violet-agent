@@ -1,0 +1,244 @@
+"""ui/workers.py 的离屏测试：确认桥超时/弹窗映射、AgentWorker 信号与依赖注入。"""
+
+from __future__ import annotations
+
+import os
+import time
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from pydantic import BaseModel
+from PyQt6.QtCore import (
+    QCoreApplication,
+    QEventLoop,
+    QObject,
+    QThread,
+    QTimer,
+    pyqtSlot,
+)
+from PyQt6.QtWidgets import QMessageBox
+
+from agent.trace import AgentResult
+from eval.mock_llm import ScriptedLLM, reply_text, reply_tool
+from tools.base import BaseTool, ToolResult
+from tools.registry import ToolRegistry
+from ui.workers import AgentWorker, ConfirmBridge, _ConfirmEvent
+
+
+class EchoArgs(BaseModel):
+    text: str = ""
+
+
+class EchoTool(BaseTool):
+    name = "echo"
+    description = "测试用回显工具"
+    args_schema = EchoArgs
+    timeout = 5.0
+
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+
+    def run(self, text: str = "") -> ToolResult:
+        self.calls.append({"text": text})
+        return ToolResult(ok=True, output=f"echo:{text}")
+
+
+class NoteArgs(BaseModel):
+    note: str = ""
+
+
+class WriteNoteTool(BaseTool):
+    name = "write_note"
+    description = "测试用 L3 写入工具"
+    args_schema = NoteArgs
+    permission = "L3"
+    timeout = 5.0
+
+    def __init__(self) -> None:
+        self.writes: list[dict] = []
+
+    def run(self, note: str = "") -> ToolResult:
+        self.writes.append({"note": note})
+        return ToolResult(ok=True, output=f"已写入：{note}")
+
+
+def make_registry(*tools: BaseTool) -> ToolRegistry:
+    registry = ToolRegistry()
+    for tool in tools:
+        registry.register(tool)
+    return registry
+
+
+# ------------------------------------------------------------------ ConfirmBridge
+
+
+def test_confirm_bridge_timeout_is_reject():
+    bridge = ConfirmBridge()
+    bridge.asked.disconnect()  # 主线程不接槽：模拟 UI 没响应
+    started = time.perf_counter()
+    assert bridge.ask("write_file", {"path": "a.txt"}, timeout=0.05) is False
+    assert time.perf_counter() - started < 1.0
+
+
+def test_confirm_bridge_show_maps_yes_and_no(monkeypatch):
+    bridge = ConfirmBridge()
+    captured: dict = {}
+
+    def fake_question(parent, title, text, buttons, default):
+        captured["text"] = text
+        captured["default"] = default
+        return QMessageBox.StandardButton.Yes
+
+    monkeypatch.setattr(QMessageBox, "question", fake_question)
+    ev = _ConfirmEvent()
+    bridge._show("write_file", {"path": "a.txt"}, ev)
+    assert ev.done.is_set() is True
+    assert ev.result is True
+    assert captured["default"] == QMessageBox.StandardButton.No
+    assert "write_file" in captured["text"] and "a.txt" in captured["text"]
+
+    monkeypatch.setattr(
+        QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.No
+    )
+    ev2 = _ConfirmEvent()
+    bridge._show("write_file", {"path": "a.txt"}, ev2)
+    assert ev2.done.is_set() and ev2.result is False
+
+
+def test_confirm_bridge_show_exception_still_releases_waiter(monkeypatch):
+    bridge = ConfirmBridge()
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("弹窗失败")
+
+    monkeypatch.setattr(QMessageBox, "question", boom)
+    ev = _ConfirmEvent()
+    bridge._show("write_file", {}, ev)  # 不抛：异常被吞，按拒绝
+    assert ev.done.is_set() and ev.result is False
+
+
+# ------------------------------------------------------------------ AgentWorker
+
+
+def test_agent_worker_emits_step_and_result():
+    echo = EchoTool()
+    llm = ScriptedLLM(
+        [reply_tool("echo", {"text": "hi"}), reply_text("回显完成")]
+    )
+    worker = AgentWorker(
+        "请回显 hi",
+        system_prompt="你是测试助手",
+        llm=llm,
+        registry=make_registry(echo),
+        max_steps=4,
+    )
+    steps: list[dict] = []
+    results: list[AgentResult] = []
+    errors: list[str] = []
+    worker.step_ready.connect(steps.append)
+    worker.result_ready.connect(results.append)
+    worker.error_ready.connect(errors.append)
+
+    worker.run()
+
+    assert errors == []
+    assert len(steps) == 1
+    assert steps[0]["idx"] == 0
+    assert steps[0]["tool"] == "echo"
+    assert steps[0]["args"] == {"text": "hi"}
+    assert steps[0]["status"] == "ok"
+    assert len(results) == 1
+    res = results[0]
+    assert isinstance(res, AgentResult)
+    assert res.ok is True
+    assert res.answer == "回显完成"
+    assert res.attempts == 1
+    assert res.temperature is None
+    assert echo.calls == [{"text": "hi"}]
+    # system prompt 与 tools 都传到了模型
+    first_req = llm.requests[0]
+    assert first_req["messages"][0] == {"role": "system", "content": "你是测试助手"}
+    assert {t["function"]["name"] for t in first_req["tools"]} == {"echo"}
+
+
+def test_agent_worker_uses_injected_confirm_for_l3():
+    note = WriteNoteTool()
+    llm = ScriptedLLM(
+        [reply_tool("write_note", {"note": "hello"}), reply_text("已取消，没有写入。")]
+    )
+    worker = AgentWorker(
+        "写一条笔记",
+        llm=llm,
+        registry=make_registry(note),
+        confirm=lambda name, args: False,
+    )
+    steps: list[dict] = []
+    results: list[AgentResult] = []
+    worker.step_ready.connect(steps.append)
+    worker.result_ready.connect(results.append)
+
+    worker.run()
+
+    assert len(steps) == 1 and steps[0]["status"] == "rejected"
+    assert note.writes == []
+    assert len(results) == 1 and results[0].ok is True
+    assert results[0].answer == "已取消，没有写入。"
+
+
+def test_agent_worker_catches_construction_errors_into_error_ready():
+    worker = AgentWorker(
+        "x",
+        llm=ScriptedLLM([reply_text("不会被调用")]),
+        registry=object(),  # 缺 schemas()，故意让循环外层抛异常
+    )
+    results: list[AgentResult] = []
+    errors: list[str] = []
+    worker.result_ready.connect(results.append)
+    worker.error_ready.connect(errors.append)
+
+    worker.run()  # 不让异常逃出线程
+
+    assert results == []
+    assert len(errors) == 1 and "schemas" in errors[0]
+
+
+def test_agent_worker_thread_delivers_signals_on_main_thread():
+    """真实 QThread：工作线程 emit，主线程槽收到（QueuedConnection）。"""
+    app = QCoreApplication.instance() or QCoreApplication([])
+    main_thread = QThread.currentThread()
+
+    class Receiver(QObject):
+        def __init__(self) -> None:
+            super().__init__()
+            self.steps: list[dict] = []
+            self.result: AgentResult | None = None
+            self.on_main: list[bool] = []
+            self.loop = QEventLoop()
+
+        @pyqtSlot(dict)
+        def on_step(self, step: dict) -> None:
+            self.on_main.append(QThread.currentThread() is main_thread)
+            self.steps.append(step)
+
+        @pyqtSlot(object)
+        def on_result(self, result: AgentResult) -> None:
+            self.on_main.append(QThread.currentThread() is main_thread)
+            self.result = result
+            self.loop.quit()
+
+    llm = ScriptedLLM([reply_tool("echo", {"text": "hi"}), reply_text("完成")])
+    worker = AgentWorker("回显", llm=llm, registry=make_registry(EchoTool()))
+    receiver = Receiver()
+    worker.step_ready.connect(receiver.on_step)
+    worker.result_ready.connect(receiver.on_result)
+
+    QTimer.singleShot(5000, receiver.loop.quit)  # 防挂死
+    worker.start()
+    receiver.loop.exec()
+    worker.wait(5000)
+
+    assert not worker.isRunning()
+    assert len(receiver.steps) == 1 and receiver.steps[0]["status"] == "ok"
+    assert receiver.result is not None and receiver.result.ok is True
+    assert receiver.on_main == [True, True]
+    assert app is not None

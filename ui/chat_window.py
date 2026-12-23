@@ -6,6 +6,9 @@
 
 from __future__ import annotations
 
+import html
+import json
+
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QAction, QFont
 from PyQt6.QtWidgets import (
@@ -21,13 +24,32 @@ from PyQt6.QtWidgets import (
 
 import app_config
 import runtime
+from agent.trace import AgentResult, JsonlTrace
 from core.logging_setup import logger
 from core.tts import check_api, speak, translate_for_tts
 import core.tts as tts_mod
-from ui.workers import AIWorker
+from ui.workers import AgentWorker, ConfirmBridge
 from voice_input import start_listening, voice_input_async
 
 TYPEWRITER_INTERVAL_MS = 50  # 每 50ms 打一个字
+
+# Step 状态 → (图标, 中文标签, 颜色)；status 原文也一并显示，方便验收与排查
+_STEP_DISPLAY = {
+    "ok": ("✓", "成功", "#2e7d32"),
+    "error": ("✗", "出错", "#c62828"),
+    "blocked": ("⛔", "已拦截", "#ad5d00"),
+    "rejected": ("🚫", "用户拒绝", "#6a1b9a"),
+    "parse_error": ("⚠", "参数解析失败", "#b26a00"),
+}
+_STEP_TEXT_LIMIT = 160
+
+
+def _one_line(text: str, limit: int = _STEP_TEXT_LIMIT) -> str:
+    """侧栏里每条 Step 只占有限高度：压成一行，超长截断。"""
+    flat = " ".join(str(text).split())
+    if len(flat) > limit:
+        return flat[: limit - 1] + "…"
+    return flat
 
 
 class ChatHistoryWindow(QMainWindow):
@@ -63,6 +85,35 @@ class ChatHistoryWindow(QMainWindow):
     def append(self, msg: str) -> None:
         self.text_display.append(msg)
 
+    def append_step(self, step: dict) -> None:
+        """把一条 Step 渲染成带状态色的侧栏记录（只在主线程调用）。"""
+        status = str(step.get("status") or "error")
+        icon, label, color = _STEP_DISPLAY.get(status, ("•", status, "#4a4038"))
+        idx = int(step.get("idx", 0)) + 1
+        tool = str(step.get("tool") or "（未知工具）")
+        elapsed = float(step.get("elapsed") or 0.0)
+        elapsed_html = f" · {elapsed:.2f}s" if elapsed > 0 else ""
+
+        args = step.get("args") or {}
+        try:
+            args_text = json.dumps(args, ensure_ascii=False, sort_keys=True, default=str)
+        except (TypeError, ValueError):
+            args_text = str(args)
+        result_text = step.get("result") or step.get("output") or "（无输出）"
+
+        head = (
+            f'<span style="color:{color};font-weight:600;">'
+            f"[Step {idx}] {icon} {html.escape(status)} · {html.escape(label)}</span>"
+            f' <span style="color:#7a6f60;">{html.escape(tool)}{elapsed_html}</span>'
+        )
+        body = (
+            f'<span style="color:#8a7f70;">参数：</span>'
+            f'<span style="color:#4a4038;">{html.escape(_one_line(args_text))}</span><br>'
+            f'<span style="color:{color};">结果：</span>'
+            f'<span style="color:#4a4038;">{html.escape(_one_line(str(result_text)))}</span>'
+        )
+        self.text_display.append(f"{head}<br>{body}")
+
     def eventFilter(self, obj, event) -> bool:
         if (
             event.type() == event.Type.MouseButtonPress
@@ -87,7 +138,10 @@ class ChatWindow(QMainWindow):
         self.voice_result.connect(self._on_voice_result)
         self._bind_tts_log()
 
-        self._worker: AIWorker | None = None
+        self._worker: AgentWorker | None = None
+        # 两者都必须在主线程创建：bridge 的槽要在主线程弹窗
+        self._bridge = ConfirmBridge(self)
+        self._tracer = JsonlTrace()
         self.is_recording = False
 
         # 让主窗口能接收键盘事件，否则 "按住空格说话" 不会触发
@@ -290,15 +344,38 @@ class ChatWindow(QMainWindow):
             self._log_history("【系统】朗读切换为汉语\n")
             return
 
-        # TODO(第3周)：这里不再直接起 AIWorker，而是起 AgentLoop.run(user_text)，
-        # 由循环把每一步的观察结果通过信号推回来。
+        # 第 2 周：切到 ReAct 主循环；循环在 QThread 里跑，不阻塞 UI。
         self.input_box.setEnabled(False)
         self.input_box.setPlaceholderText("薇尔莉特正在书写中...")
         self.mascot_win.switch_think()
-        self._worker = AIWorker(user_text)
-        self._worker.reply_ready.connect(self._on_reply)
+        self._worker = AgentWorker(
+            user_text,
+            system_prompt=runtime.get_full_prompt(),
+            bridge=self._bridge,
+            tracer=self._tracer,
+        )
+        self._worker.step_ready.connect(self._on_step)
+        self._worker.result_ready.connect(self._on_result)
         self._worker.error_ready.connect(self._on_error)
         self._worker.start()
+
+    # ------------------------------------------------------------ Agent 执行过程
+
+    def _on_step(self, step: dict) -> None:
+        """主线程槽：每完成一次工具尝试，侧栏追加一条带状态的记录。"""
+        self.history_win.append_step(step)
+
+    def _on_result(self, result: AgentResult) -> None:
+        """主线程槽：Agent 任务结束（成功走回复；失败显示兜底文案并留技术日志）。"""
+        if result.ok:
+            self._on_reply(result.answer)
+            return
+
+        detail = result.error or result.answer or "任务未完成"
+        logger.warning(f"[chat] Agent 任务失败: {detail}")
+        self._log_history(f"【异常】{detail}\n")
+        self.reply_display.setPlainText(f"薇尔莉特：{result.answer or detail}")
+        self._restore_input()
 
     # ------------------------------------------------------------ 回复
 
