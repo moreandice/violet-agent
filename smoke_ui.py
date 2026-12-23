@@ -57,6 +57,25 @@ def main() -> int:
     missing = [s for s in ("ok", "error", "blocked", "rejected", "parse_error") if s not in plain]
     print("step_statuses:", "OK" if not missing else f"MISSING {missing}")
 
+    # TTS 离线降级：合成服务没开时必须回退到纯文字并恢复输入框
+    from PyQt6.QtTest import QTest
+
+    import app_config
+    import ui.chat_window as chat_mod
+
+    original_tts, original_speak = app_config.ENABLE_TTS, chat_mod.speak
+    app_config.ENABLE_TTS = True
+    chat_mod.speak = lambda text, lang="zh", on_play=None, on_audio_finish=None: (
+        on_audio_finish() if on_audio_finish else None
+    )
+    try:
+        chat._on_reply("好")
+        QTest.qWait(250)
+        fallback_ok = "好" in chat.reply_display.toPlainText() and chat.input_box.isEnabled()
+    finally:
+        app_config.ENABLE_TTS, chat_mod.speak = original_tts, original_speak
+    print("tts_fallback:", "OK" if fallback_ok else "FAIL")
+
     import runtime
 
     print("is_sick:", runtime.is_sick, "| tts_lang:", runtime.tts_lang, "| paused:", runtime.paused)
@@ -67,7 +86,7 @@ def main() -> int:
     mascot.close()
     print("CLOSED OK")
 
-    ok = all(not v.isNull() for v in pixmaps.values()) and not missing
+    ok = all(not v.isNull() for v in pixmaps.values()) and not missing and fallback_ok
     return 0 if ok else 2
 
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import html
 import json
+import threading
 
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QAction, QFont
@@ -389,12 +390,29 @@ class ChatWindow(QMainWindow):
                 text_speak, actual_lang = translate_for_tts(answer, runtime.tts_lang)
             else:
                 text_speak, actual_lang = answer, runtime.tts_lang
+
+            played = threading.Event()
+
+            def _on_play() -> None:
+                played.set()
+                self.play_started.emit(answer)
+
+            def _on_finish() -> None:
+                # TTS 服务没开 / 没有有效句子 / 全部合成失败时，降级为纯文字显示
+                if not played.is_set():
+                    self.play_started.emit(answer)
+
             # 立绘回待机由 mascot 自己的 60s 计时器负责，这里只管触发"开始说话"
-            speak(
-                text_speak,
-                lang=actual_lang,
-                on_play=lambda: self.play_started.emit(answer),
-            )
+            try:
+                speak(
+                    text_speak,
+                    lang=actual_lang,
+                    on_play=_on_play,
+                    on_audio_finish=_on_finish,
+                )
+            except Exception:
+                logger.exception("[chat] TTS 启动异常，降级为纯文字回复")
+                self.play_started.emit(answer)
         else:
             self.reply_display.setPlainText(f"薇尔莉特：{answer}")
             self._restore_input()
