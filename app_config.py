@@ -51,10 +51,39 @@ def _flag(name: str, default: bool = False) -> bool:
     return value in {"1", "true", "yes", "on"}
 
 
+def _number(name: str, default: float) -> float:
+    """读数值型配置；没填或填坏了都退回默认值（别让一个手滑的小数点把启动弄崩）。"""
+    raw = _text(name)
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+def _integer(name: str, default: int) -> int:
+    raw = _text(name)
+    if not raw:
+        return default
+    try:
+        return int(float(raw))
+    except ValueError:
+        return default
+
+
 ENABLE_TTS = _flag("ENABLE_TTS", False)
 HOME_CITY = _text("HOME_CITY", "襄阳") or "襄阳"
 TTS_BAT_PATH = _text("TTS_BAT_PATH")
 LOG_LEVEL = _text("LOG_LEVEL", "INFO") or "INFO"
 
-# 第 0 周只用来确认"模型能通"，第 2 周起由 llm/client.py 接管
+# ===== 大模型（第 0 周用来确认"模型能通"；第 2 周起由 llm/client.py 的 LLMClient.from_config() 读取）=====
+LLM_API_KEY = _text("ARK_API_KEY")
+LLM_API_URL = (
+    _text("API_URL", "https://ark.cn-beijing.volces.com/api/v3/chat/completions")
+    or "https://ark.cn-beijing.volces.com/api/v3/chat/completions"
+)
 LLM_MODEL_NAME = _text("LLM_MODEL_NAME")
+LLM_TEMPERATURE = _number("TEMPERATURE", 0.3)
+LLM_MAX_TOKENS = _integer("MAX_TOKENS", 1500)
+LLM_TIMEOUT_SECONDS = _number("LLM_TIMEOUT", 60.0)
