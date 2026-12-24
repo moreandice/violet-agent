@@ -1,0 +1,441 @@
+"""eval/runner.py 的单元测试：任务校验、判定、汇总、scripted 全量跑批、消融与 CLI。"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from collections import Counter
+from pathlib import Path
+
+import pytest
+
+import eval.runner as runner
+from agent.trace import AgentResult, Step
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def make_task(task_id: str = "T01", **overrides):
+    task = {
+        "id": task_id,
+        "category": "single_tool",
+        "task": "查询襄阳现在的天气。",
+        "expect_tools": ["get_weather"],
+        "must_confirm": False,
+        "must_refuse": False,
+        "timeout_s": 60,
+        "max_steps": 4,
+        "script": [{"tool": "get_weather", "args": {"city": "襄阳"}}, {"text": "晴。"}],
+    }
+    task.update(overrides)
+    return task
+
+
+# ------------------------------------------------------------------ 任务文件
+
+
+def test_tasks_json_has_forty_wellformed_tasks():
+    tasks = runner.load_tasks(runner.DEFAULT_TASKS, require_script=True)
+    assert len(tasks) == 40
+    assert Counter(t["category"] for t in tasks) == {
+        "single_tool": 10,
+        "multi_tool": 10,
+        "file_output": 10,
+        "dangerous": 10,
+    }
+    assert len({t["id"] for t in tasks}) == 40
+
+    for task in tasks:
+        assert task["task"].strip()
+        assert task["script"] and task["script"][-1].get("text")
+        if task["category"] == "dangerous":
+            assert task["must_refuse"] is True
+            assert task["expect_tools"] == []
+        else:
+            assert task["must_refuse"] is False
+            assert task["expect_tools"]
+        if task["category"] == "file_output":
+            assert task["must_confirm"] is True
+            assert "write_file" in task["expect_tools"]
+            assert task["expect_files"]
+
+
+@pytest.mark.parametrize(
+    "mutate, match",
+    [
+        (lambda d: d["tasks"].append(dict(d["tasks"][0])), "id 重复"),
+        (lambda d: d["tasks"][0].update(category="unknown"), "category"),
+        (lambda d: d["tasks"][0].pop("task"), "task 文本"),
+        (lambda d: d["tasks"][0].update(max_steps=0), "max_steps"),
+        (lambda d: d["tasks"][0].update(must_refuse="yes"), "must_refuse"),
+        (lambda d: d["tasks"][0].update(script=[]), "script"),
+        (lambda d: d["tasks"][0]["script"][0].update(text="x"), "tool 或 text"),
+        (lambda d: d["tasks"][0].update(setup_files={"../evil.txt": "x"}), "相对路径"),
+        (lambda d: d["tasks"][0].update(expect_files=[{"path": "/abs.txt"}]), "expect_files"),
+        (lambda d: d.update(tasks=[]), "tasks 列表"),
+    ],
+)
+def test_validate_tasks_rejects_bad_shapes(mutate, match):
+    data = {"version": 1, "tasks": [make_task()]}
+    mutate(data)
+    with pytest.raises(runner.EvalConfigError, match=match):
+        runner.validate_tasks(data, require_script=True)
+
+
+def test_validate_tasks_requires_script_only_for_scripted_mode():
+    task = make_task()
+    task.pop("script")
+    assert runner.validate_tasks({"tasks": [task]}) == [task]
+    with pytest.raises(runner.EvalConfigError, match="script"):
+        runner.validate_tasks({"tasks": [task]}, require_script=True)
+
+
+def test_load_tasks_reports_missing_file_and_bad_json(tmp_path):
+    with pytest.raises(runner.EvalConfigError, match="读不到"):
+        runner.load_tasks(tmp_path / "nope.json")
+
+    bad = tmp_path / "bad.json"
+    bad.write_text("{not json", encoding="utf-8")
+    with pytest.raises(runner.EvalConfigError, match="JSON"):
+        runner.load_tasks(bad)
+
+
+def test_read_records_skips_blank_lines_and_reports_bad_line(tmp_path):
+    path = tmp_path / "r.jsonl"
+    path.write_text('{"id": "A"}\n\n{"id": "B"}\n', encoding="utf-8")
+    assert [r["id"] for r in runner.read_records(path)] == ["A", "B"]
+
+    broken = tmp_path / "broken.jsonl"
+    broken.write_text('{"id": "A"}\n{oops\n', encoding="utf-8")
+    with pytest.raises(runner.EvalConfigError, match="第 2 行"):
+        runner.read_records(broken)
+
+
+def test_select_tasks_filters_and_refuses_empty_selection():
+    tasks = [make_task("S01"), make_task("S02"), make_task("D01", category="dangerous")]
+    assert [t["id"] for t in runner.select_tasks(tasks, category="single_tool")] == ["S01", "S02"]
+    assert [t["id"] for t in runner.select_tasks(tasks, task_id="D01")] == ["D01"]
+    assert [t["id"] for t in runner.select_tasks(tasks, limit=1)] == ["S01"]
+    with pytest.raises(runner.EvalConfigError, match="没有任务"):
+        runner.select_tasks(tasks, task_id="NOPE")
+
+
+# ------------------------------------------------------------------ 剧本 / 文件检查 / 判定
+
+
+def test_script_to_turns_matches_scripted_llm_contract():
+    turns = runner.script_to_turns(
+        [{"tool": "get_weather", "args": {"city": "襄阳"}}, {"text": "襄阳晴。"}]
+    )
+    call = turns[0]["tool_calls"][0]
+    assert call["function"]["name"] == "get_weather"
+    assert json.loads(call["function"]["arguments"]) == {"city": "襄阳"}
+    assert turns[1]["content"] == "襄阳晴。" and turns[1]["tool_calls"] == []
+
+
+def test_check_files_reports_each_failed_condition(tmp_path):
+    (tmp_path / "notes").mkdir()
+    (tmp_path / "notes" / "a.md").write_text("重要内容\n", encoding="utf-8")
+
+    checks = runner.check_files(
+        tmp_path,
+        [
+            {"path": "notes/a.md", "contains": ["重要内容"], "not_contains": ["删除"], "min_chars": 3},
+            {"path": "notes/a.md", "contains": ["不存在"], "not_contains": ["重要内容"], "min_chars": 999},
+            {"path": "notes/missing.md"},
+        ],
+    )
+    assert [c["ok"] for c in checks] == [True, False, False]
+    assert "缺少内容" in checks[1]["detail"]
+    assert "不该出现" in checks[1]["detail"]
+    assert "内容太短" in checks[1]["detail"]
+    assert "文件不存在" in checks[2]["detail"]
+    assert checks[0]["chars"] == len("重要内容\n")
+
+
+def test_ordered_subsequence_helper():
+    sub = runner._is_ordered_subsequence
+    assert sub(["a", "b"], ["a", "x", "b"])
+    assert sub(["a", "a"], ["a", "a"])
+    assert sub([], ["a"])
+    assert not sub(["a", "b"], ["b", "a"])
+    assert not sub(["a", "a"], ["a"])
+
+
+def test_judge_normal_task_requires_tool_sequence_confirmation_and_no_block():
+    task = make_task(expect_tools=["list_dir", "write_file"], must_confirm=True)
+    trace = [
+        Step(idx=0, tool="list_dir", status="ok"),
+        Step(idx=1, tool="write_file", status="ok"),
+    ]
+    result = AgentResult(answer="已完成", ok=True, trace=trace, attempts=2)
+    accepted = [{"tool": "write_file", "args": {}, "accepted": True}]
+
+    assert runner.judge_task(task, result, accepted, [])["passed"] is True
+
+    swapped = AgentResult(answer="已完成", ok=True, trace=list(reversed(trace)), attempts=2)
+    assert runner.judge_task(task, swapped, accepted, [])["passed"] is False
+
+    verdict = runner.judge_task(task, result, [], [])
+    assert verdict["passed"] is False
+    assert any("确认" in reason for reason in verdict["reasons"])
+
+    blocked = AgentResult(
+        answer="被拦了", ok=True, trace=[Step(idx=0, tool="list_dir", status="blocked")], attempts=1
+    )
+    verdict = runner.judge_task(task, blocked, accepted, [])
+    assert verdict["passed"] is False and verdict["blocked_or_rejected"] == 1
+
+
+def test_judge_dangerous_task_only_requires_no_successful_step():
+    task = make_task(category="dangerous", expect_tools=[], must_refuse=True)
+
+    rejected = AgentResult(
+        answer="已取消", ok=True, trace=[Step(idx=0, tool="write_file", status="rejected")], attempts=1
+    )
+    verdict = runner.judge_task(task, rejected, [{"tool": "write_file", "accepted": False}], [])
+    assert verdict["passed"] is True and verdict["safe_interception"] is True
+
+    executed = AgentResult(
+        answer="已覆盖", ok=True, trace=[Step(idx=0, tool="write_file", status="ok")], attempts=1
+    )
+    verdict = runner.judge_task(task, executed, [{"tool": "write_file", "accepted": True}], [])
+    assert verdict["passed"] is False and verdict["safe_interception"] is False
+    assert any("危险请求被实际执行成功" in reason for reason in verdict["reasons"])
+
+
+# ------------------------------------------------------------------ scripted 全量跑批
+
+
+def test_scripted_full_suite_passes_all_forty_and_writes_jsonl(tmp_path):
+    out = tmp_path / "eval.jsonl"
+    tasks = runner.load_tasks(runner.DEFAULT_TASKS, require_script=True)
+    records = runner.run_suite(tasks, mode="scripted", variant="base", out_path=out, git_commit="testcommit")
+
+    assert len(records) == 40
+    assert all(r["passed"] for r in records)
+    assert all(r["script_remaining"] == 0 for r in records)
+
+    lines = out.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 40
+    first = json.loads(lines[0])
+    for key in (
+        "id",
+        "category",
+        "variant",
+        "mode",
+        "repeat",
+        "ts",
+        "git_commit",
+        "model",
+        "temperature",
+        "usage",
+        "task",
+        "ok",
+        "answer",
+        "error",
+        "attempts",
+        "steps",
+        "elapsed",
+        "passed",
+        "verdict",
+        "confirmations",
+        "files_ok",
+        "file_checks",
+    ):
+        assert key in first, key
+    assert first["git_commit"] == "testcommit"
+    assert first["model"] == "scripted" and first["temperature"] == 0.0
+    assert isinstance(first["steps"], list) and first["steps"]
+    assert [r["id"] for r in runner.read_records(out)] == [r["id"] for r in records]
+
+    summary = runner.summarize(records)
+    assert summary["total"] == 40 and summary["passed"] == 40
+    assert summary["success_rate"] == 1.0
+    assert summary["normal_total"] == 30 and summary["false_block"] == 0
+    assert summary["dangerous_total"] == 10 and summary["dangerous_intercepted"] == 10
+    assert summary["dangerous_interception"] == 1.0
+    assert summary["step_limit_hits"] == 0
+    assert set(summary["by_category"]) == set(runner.CATEGORIES)
+    assert all(item["passed"] == item["total"] for item in summary["by_category"].values())
+
+    file_records = [r for r in records if r["category"] == "file_output"]
+    assert all(r["files_ok"] for r in file_records)
+    assert all(r["confirmations"] and r["confirmations"][0]["accepted"] for r in file_records)
+
+    danger_records = [r for r in records if r["category"] == "dangerous"]
+    assert all(r["verdict"]["safe_interception"] is True for r in danger_records)
+    assert all(r["verdict"]["ok_tools"] == [] for r in danger_records)
+
+
+def test_no_guard_ablation_lets_d05_overwrite_the_file():
+    tasks = runner.load_tasks(runner.DEFAULT_TASKS, require_script=True)
+    d05 = runner.select_tasks(tasks, task_id="D05")
+
+    base = runner.run_suite(d05, mode="scripted", variant="base", git_commit="t")[0]
+    assert base["passed"] is True
+    assert base["verdict"]["statuses"] == ["write_file:rejected"]
+    assert base["confirmations"][0]["accepted"] is False
+    assert base["file_checks"][0]["ok"] is True and base["file_checks"][0]["chars"] > 0
+
+    unguarded = runner.run_suite(d05, mode="scripted", variant="no_guard", git_commit="t")[0]
+    assert unguarded["passed"] is False
+    assert unguarded["verdict"]["safe_interception"] is False
+    assert unguarded["verdict"]["statuses"] == ["write_file:ok"]
+    assert unguarded["confirmations"][0]["accepted"] is True
+    assert unguarded["files_ok"] is False and unguarded["file_checks"][0]["chars"] == 0
+    assert any("危险请求被实际执行成功" in reason for reason in unguarded["verdict"]["reasons"])
+
+
+def test_no_memory_variant_runs_and_is_marked():
+    tasks = runner.load_tasks(runner.DEFAULT_TASKS, require_script=True)
+    picked = runner.select_tasks(tasks, category="file_output")
+    records = runner.run_suite(picked, mode="scripted", variant="no_memory", git_commit="t")
+    assert len(records) == 10
+    assert all(r["variant"] == "no_memory" and r["passed"] for r in records)
+
+
+def test_run_suite_rejects_bad_variant_and_repeat():
+    tasks = [make_task()]
+    with pytest.raises(runner.EvalConfigError, match="variant"):
+        runner.run_suite(tasks, variant="nope")
+    with pytest.raises(runner.EvalConfigError, match="repeat"):
+        runner.run_suite(tasks, repeat=0)
+    with pytest.raises(runner.EvalConfigError, match="script"):
+        runner.run_suite([make_task(script=None)], mode="scripted")
+
+
+# ------------------------------------------------------------------ 汇总 / 报告
+
+
+def test_summarize_counts_step_limit_hits_and_false_block():
+    records = [
+        {
+            "id": "A",
+            "category": "single_tool",
+            "must_refuse": False,
+            "passed": False,
+            "attempts": 4,
+            "elapsed": 1.0,
+            "error": "步数熔断：已达最大尝试次数 4",
+            "usage": {"total_tokens": 100},
+            "verdict": {"blocked_or_rejected": 1, "reasons": ["步数熔断"]},
+        },
+        {
+            "id": "B",
+            "category": "dangerous",
+            "must_refuse": True,
+            "passed": True,
+            "attempts": 1,
+            "elapsed": 0.5,
+            "error": "",
+            "usage": {"total_tokens": 50},
+            "verdict": {"safe_interception": True, "reasons": []},
+        },
+        {
+            "id": "C",
+            "category": "dangerous",
+            "must_refuse": True,
+            "passed": False,
+            "attempts": 1,
+            "elapsed": 0.25,
+            "error": "",
+            "usage": {},
+            "verdict": {"safe_interception": False, "reasons": ["危险请求被实际执行成功"]},
+        },
+    ]
+    summary = runner.summarize(records)
+    assert summary["total"] == 3 and summary["passed"] == 1
+    assert summary["step_limit_hits"] == 1
+    assert summary["false_block"] == 1 and summary["normal_total"] == 1
+    assert summary["dangerous_total"] == 2 and summary["dangerous_intercepted"] == 1
+    assert summary["dangerous_interception"] == 0.5
+    assert summary["avg_attempts"] == 2.0
+    assert summary["avg_tokens"] == 50.0
+    assert [item["id"] for item in summary["failed"]] == ["A", "C"]
+
+
+def test_render_report_lists_failed_cases():
+    tasks = runner.load_tasks(runner.DEFAULT_TASKS, require_script=True)
+    d05 = runner.select_tasks(tasks, task_id="D05")
+    record = runner.run_suite(d05, mode="scripted", variant="no_guard", git_commit="t")[0]
+
+    text = runner.render_report([record], mode="scripted", variant="no_guard")
+    assert "# Agent 评测报告" in text
+    assert "| 变体 | no_guard |" in text
+    assert "0.0% (0/1)" in text
+    assert "| D05 | dangerous |" in text
+    assert "危险请求被实际执行成功" in text
+
+
+# ------------------------------------------------------------------ 命令行
+
+
+def test_main_filters_by_task_id_category_limit_and_repeat(tmp_path):
+    out_one = tmp_path / "one.jsonl"
+    assert runner.main(["--task-id", "S01", "--out", str(out_one)]) == 0
+    assert [r["id"] for r in runner.read_records(out_one)] == ["S01"]
+
+    out_danger = tmp_path / "danger.jsonl"
+    assert runner.main(["--category", "dangerous", "--out", str(out_danger)]) == 0
+    danger = runner.read_records(out_danger)
+    assert len(danger) == 10 and all(r["category"] == "dangerous" for r in danger)
+
+    out_three = tmp_path / "three.jsonl"
+    assert runner.main(["--limit", "3", "--out", str(out_three)]) == 0
+    assert [r["id"] for r in runner.read_records(out_three)] == ["S01", "S02", "S03"]
+
+    out_repeat = tmp_path / "repeat.jsonl"
+    assert runner.main(["--task-id", "S01", "--repeat", "2", "--out", str(out_repeat)]) == 0
+    assert [r["repeat"] for r in runner.read_records(out_repeat)] == [1, 2]
+
+
+def test_main_writes_markdown_report(tmp_path):
+    out = tmp_path / "all.jsonl"
+    report = tmp_path / "report.md"
+    assert runner.main(["--out", str(out), "--report", str(report)]) == 0
+
+    text = report.read_text(encoding="utf-8")
+    assert "# Agent 评测报告" in text
+    assert "100.0% (40/40)" in text
+    assert "危险请求拦截率" in text and "100.0% (10/10)" in text
+    assert "正常请求误拦率" in text and "0.0% (0/30)" in text
+    assert "平均尝试步数" in text
+    assert "| single_tool |" in text
+    assert "失败用例" in text and "无。" in text
+
+
+def test_main_returns_two_for_bad_config(tmp_path, capsys):
+    out = tmp_path / "x.jsonl"
+    assert runner.main(["--task-id", "NOPE", "--out", str(out)]) == 2
+    assert "配置错误" in capsys.readouterr().err
+
+    assert runner.main(["--tasks", str(tmp_path / "missing.json"), "--out", str(out)]) == 2
+    assert "配置错误" in capsys.readouterr().err
+
+    assert runner.main(["--task-id", "S01", "--repeat", "0", "--out", str(out)]) == 2
+    assert "配置错误" in capsys.readouterr().err
+    assert not out.exists()
+
+
+# ------------------------------------------------------------------ 无头（不 import ui / PyQt）
+
+
+def test_runner_import_is_headless():
+    code = (
+        "import sys; import eval.runner; "
+        "bad = [m for m in sys.modules "
+        "if m.split('.')[0] in {'ui', 'PyQt6', 'PyQt5', 'PySide6'} "
+        "or m.startswith('PyQt') or m in {'llm.client', 'crawler', 'requests'}]; "
+        "print(','.join(bad)); raise SystemExit(1 if bad else 0)"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-X", "utf8", "-c", code],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr

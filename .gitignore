@@ -53,3 +53,6 @@ static/prep_png/
 *.egg-info/
 build/
 dist/
+
+# 评测原始输出（可重跑生成，不入库）
+eval/results/
