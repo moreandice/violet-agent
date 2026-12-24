@@ -137,6 +137,33 @@ def money()->str:
     write_cache(cache_name,res_text)
     return res_text
 
+def gold()->str:
+    """只查上海金交所 Au99.99 金价（一行文本），给 Agent 的 market_quote 工具用。
+
+    为什么不直接复用 money()：money() 要连调 akshare 三个接口（美元、日元、金价），
+    每个间隔 3 秒；Agent 的汇率已经由 Frankfurter 新源拿到，只需要金价这一项。
+    money() 本身一行没动，老 UI 的返回值不受影响。
+    """
+    cache_name = "gold"
+    content, cache_ts = read_cache(cache_name)
+    current_ts = time.time()
+    if content and (current_ts - cache_ts) < COOLDOWN:
+        return content
+
+    try:
+        _wait_http_gap()
+        df_gold = ak.spot_hist_sge(symbol="Au99.99")
+        latest = df_gold.iloc[-1]
+        gold_price = latest["close"]
+        gold_date = str(latest["date"])
+        out = f"上海Au99.99金价：{gold_price}  日期:{gold_date}"
+    except Exception:
+        traceback.print_exc()
+        out = "上海金价获取失败"
+
+    write_cache(cache_name, out)
+    return out
+
 def search(user_input:str)->str:
     city_list= [
     "襄阳", "谷城", "宣城", "合肥", "芜湖", "蚌埠", "淮南", "马鞍山", "黄山",

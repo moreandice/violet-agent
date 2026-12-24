@@ -260,7 +260,12 @@ class AgentLoop:
             for call in tool_calls:
                 # 注意传的是「本次之前已消耗的尝试次数」= 已记的 Step 数 = 本条的 idx
                 step = self._handle(
-                    call, idx=attempts, attempts=attempts, steps=steps, finish_reason=finish_reason
+                    call,
+                    idx=attempts,
+                    attempts=attempts,
+                    steps=steps,
+                    finish_reason=finish_reason,
+                    request=task,
                 )
                 attempts += 1
                 steps.append(step)
@@ -323,10 +328,11 @@ class AgentLoop:
         attempts: int,
         steps: Sequence[Step],
         finish_reason: str = "",
+        request: str = "",
     ) -> Step:
         """处理一个 tool_call，**每个分支都 return 一个 Step**（绝不抛、绝不跳过）。
 
-        五步顺序：防护（步数熔断 / 重复检测）→ 解析 JSON → 查工具 → L3 确认 → safe_run。
+        五步顺序：防护（意图红线 / 敏感文件 / 步数熔断 / 重复检测）→ 解析 JSON → 查工具 → L3 确认 → safe_run。
         无论走到哪个分支，``step.result`` 就是回填给模型的那段文字。
         """
         call_id = str(call.get("id") or "")
@@ -337,7 +343,7 @@ class AgentLoop:
         signature = call_signature(call)  # 与 Guard 比对的签名同源
 
         # 第 1 步：防护。被拦的调用连参数都不用解析
-        reason = self.guard.check(attempts, call, steps)
+        reason = self.guard.check(attempts, call, steps, request=request)
         if reason:
             return Step(
                 idx=idx,

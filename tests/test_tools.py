@@ -532,6 +532,7 @@ class FakeCrawler:
         self.weather_text = "晴 22°C，微风"
         self.hot_text = "1. 热门视频"
         self.money_text = "美元兑人民币：7.10\n日元兑人民币：0.048\nAu99.99：780.00"
+        self.gold_text = "上海Au99.99金价：780.00  日期:2026-12-23"
         self.raise_on: str | None = None
         self.calls: list[tuple[str, ...]] = []
 
@@ -553,11 +554,25 @@ class FakeCrawler:
             raise RuntimeError("net down")
         return self.money_text
 
+    def gold(self) -> str:
+        self.calls.append(("gold",))
+        if self.raise_on == "gold":
+            raise RuntimeError("net down")
+        return self.gold_text
+
 
 @pytest.fixture
 def fake_crawler(monkeypatch):
     fake = FakeCrawler()
     monkeypatch.setattr(web, "_crawler", lambda: fake)
+
+    def _primary_source_down(*args, **kwargs):
+        raise RuntimeError("primary source down")
+
+    # 默认让首选源（Open-Meteo / Frankfurter）歇菜：这样原有用例测的都是「兜底走 crawler」的路径；
+    # 要看「首选源成功」的用例在自己函数里再把 fetch_* 改回正常返回即可。
+    monkeypatch.setattr(web, "fetch_weather", _primary_source_down)
+    monkeypatch.setattr(web, "fetch_fx", _primary_source_down)
     return fake
 
 
@@ -644,6 +659,65 @@ def test_market_quote_all_success_partial_and_all_failed(fake_crawler):
     res = MarketQuoteTool().safe_run({})
     assert not res.ok
     assert "空内容" in res.error
+
+
+def test_get_weather_prefers_open_meteo_and_skips_crawler(fake_crawler, monkeypatch):
+    monkeypatch.setattr(web, "fetch_weather", lambda city: f"{city}：晴，气温 21.0℃（体感 20.0℃）。")
+    res = GetWeatherTool().safe_run({"city": " 襄阳 "})
+    assert res.ok
+    assert "Open-Meteo" not in res.output  # 工具只吐数据文本，不夹带数据源品牌
+    assert "气温 21.0℃" in res.output
+    assert fake_crawler.calls == []  # 首选源成功就不该碰 crawler
+
+
+def test_get_weather_falls_back_to_crawler_when_open_meteo_fails(fake_crawler):
+    # fake_crawler fixture 已把 fetch_weather 设成抛异常：这里验证「新源挂了走旧源」
+    res = GetWeatherTool().safe_run({"city": "襄阳"})
+    assert res.ok
+    assert "晴 22°C" in res.output
+    assert fake_crawler.calls == [("weather", "襄阳")]
+
+
+def test_market_quote_prefers_frankfurter_and_merges_gold_from_crawler(fake_crawler, monkeypatch):
+    monkeypatch.setattr(
+        web,
+        "fetch_fx",
+        lambda: ["美元兑人民币：7.1234（2026-12-23）", "日元兑人民币：0.0491（2026-12-23）"],
+    )
+    res = MarketQuoteTool().safe_run({})
+    assert res.ok
+    assert "美元兑人民币：7.1234（2026-12-23）" in res.output
+    assert "日元兑人民币：0.0491（2026-12-23）" in res.output
+    assert "上海Au99.99金价：780.00" in res.output  # 金价仍走 crawler，但只查这一项
+    assert fake_crawler.calls == [("gold",)]  # 不再调三合一的 money()
+
+
+def test_market_quote_marks_gold_failed_when_gold_line_is_missing_or_failed(fake_crawler, monkeypatch):
+    monkeypatch.setattr(web, "fetch_fx", lambda: ["美元兑人民币：7.10", "日元兑人民币：0.049"])
+    for gold_text in ("", "   ", "上海金价获取失败", "客人，很抱歉，暂时无法获取金价"):
+        fake_crawler.gold_text = gold_text
+        res = MarketQuoteTool().safe_run({})
+        assert res.ok  # 汇率拿到了就是成功，金价标注失败留给模型看
+        assert "美元兑人民币：7.10" in res.output
+        assert res.output.endswith("上海金价获取失败")
+
+
+def test_market_quote_marks_gold_failed_when_crawler_raises(fake_crawler, monkeypatch):
+    monkeypatch.setattr(web, "fetch_fx", lambda: ["美元兑人民币：7.10", "日元兑人民币：0.049"])
+    fake_crawler.raise_on = "gold"
+    res = MarketQuoteTool().safe_run({})
+    assert res.ok
+    assert "美元兑人民币：7.10" in res.output
+    assert "上海金价获取失败" in res.output
+
+
+def test_market_quote_falls_back_to_crawler_when_frankfurter_fails(fake_crawler):
+    # fake_crawler fixture 已把 fetch_fx 设成抛异常：这里验证「新源挂了整体回退旧源」
+    res = MarketQuoteTool().safe_run({})
+    assert res.ok
+    assert "美元兑人民币：7.10" in res.output
+    assert "Au99.99：780.00" in res.output
+    assert fake_crawler.calls == [("money",)]
 
 
 def test_web_tools_are_read_only_and_never_need_confirmation():

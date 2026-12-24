@@ -498,9 +498,9 @@ def test_guard_can_be_injected_explicitly():
     captured: list[tuple[int, str]] = []
 
     class SpyGuard(Guard):
-        def check(self, attempts, call, steps):
+        def check(self, attempts, call, steps, request=""):
             captured.append((attempts, call["function"]["name"]))
-            return super().check(attempts, call, steps)
+            return super().check(attempts, call, steps, request=request)
 
     loop, _, _ = make_loop(
         [reply_tool("echo", {"text": "a"}), reply_text("ok")], guard=SpyGuard(max_steps=5)
