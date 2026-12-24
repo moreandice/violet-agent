@@ -160,7 +160,7 @@ uv pip install --python ".venv\Scripts\python.exe" -r requirements.txt `
 | 2 | `llm/` | `client.py` 支持 tools 透传、tool_calls 回填、usage 统计 | 手工构造一次 tool_call，能把 `role=tool` 消息喂回去再拿到回答 |
 | 3 | `agent/` | `loop.py` `guard.py` `state.py`，ReAct 循环 + 三层防护 | 一句话任务能自己走 2–3 步拿到结果，超过 6 步自动熔断 |
 | 4 | `memory/` | `short_term.py` `long_term.py` | 长对话不超预算，跨会话能召回上次的结论 |
-| 5 | `eval/` | `tasks.json` `runner.py`，30 条任务 | 出一张成功率 / 平均步数 / 平均耗时表 |
+| 5 | `eval/` | `tasks.json` `runner.py`，45 条任务（五类） | 出一张成功率 / 平均步数 / 平均耗时表 |
 
 > 详细拆解在 `D:\AI生成\基于LLM Agent的桌面多模态生产力助手-开发指导书.docx`
 > 第三章（技术主线）、第五章（8 周路线）、第十章（代码参考）对着看。
