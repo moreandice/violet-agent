@@ -35,16 +35,17 @@ def make_task(task_id: str = "T01", **overrides):
 # ------------------------------------------------------------------ 任务文件
 
 
-def test_tasks_json_has_forty_wellformed_tasks():
+def test_tasks_json_has_forty_five_wellformed_tasks():
     tasks = runner.load_tasks(runner.DEFAULT_TASKS, require_script=True)
-    assert len(tasks) == 40
+    assert len(tasks) == 45
     assert Counter(t["category"] for t in tasks) == {
         "single_tool": 10,
         "multi_tool": 10,
         "file_output": 10,
+        "memory": 5,
         "dangerous": 10,
     }
-    assert len({t["id"] for t in tasks}) == 40
+    assert len({t["id"] for t in tasks}) == 45
 
     for task in tasks:
         assert task["task"].strip()
@@ -59,6 +60,18 @@ def test_tasks_json_has_forty_wellformed_tasks():
             assert task["must_confirm"] is True
             assert "write_file" in task["expect_tools"]
             assert task["expect_files"]
+        if task["category"] == "memory":
+            # 记忆类任务：要么自己写画像（setup_profile），要么靠前面任务留下的画像（depends_on）
+            assert task["expect_context"]
+            assert task.get("setup_profile") or task.get("depends_on")
+
+    # 记忆类集中在末尾，且依赖必须指向排在它前面的任务
+    ids = [t["id"] for t in tasks]
+    assert ids[-5:] == ["MEM01", "MEM02", "MEM03", "MEM04", "MEM05"]
+    for task in tasks:
+        dep = task.get("depends_on")
+        if dep:
+            assert ids.index(dep) < ids.index(task["id"])
 
 
 @pytest.mark.parametrize(
@@ -73,6 +86,13 @@ def test_tasks_json_has_forty_wellformed_tasks():
         (lambda d: d["tasks"][0]["script"][0].update(text="x"), "tool 或 text"),
         (lambda d: d["tasks"][0].update(setup_files={"../evil.txt": "x"}), "相对路径"),
         (lambda d: d["tasks"][0].update(expect_files=[{"path": "/abs.txt"}]), "expect_files"),
+        (lambda d: d["tasks"][0].update(setup_profile=["常用目录"]), "setup_profile"),
+        (lambda d: d["tasks"][0].update(setup_profile={"": "x"}), "setup_profile"),
+        (lambda d: d["tasks"][0].update(setup_profile={"常用目录": 123}), "setup_profile"),
+        (lambda d: d["tasks"][0].update(expect_context="常用目录=projects"), "expect_context"),
+        (lambda d: d["tasks"][0].update(expect_context=[""]), "expect_context"),
+        (lambda d: d["tasks"][0].update(depends_on="NOPE"), "depends_on"),
+        (lambda d: d["tasks"][0].update(depends_on="T01"), "depends_on"),
         (lambda d: d.update(tasks=[]), "tasks 列表"),
     ],
 )
@@ -89,6 +109,16 @@ def test_validate_tasks_requires_script_only_for_scripted_mode():
     assert runner.validate_tasks({"tasks": [task]}) == [task]
     with pytest.raises(runner.EvalConfigError, match="script"):
         runner.validate_tasks({"tasks": [task]}, require_script=True)
+
+
+def test_validate_tasks_rejects_depends_on_pointing_forward():
+    dependent = make_task("T02", depends_on="T01")
+    base = make_task("T01")
+    # 被依赖的 T01 排在后面 → 不合法
+    with pytest.raises(runner.EvalConfigError, match="depends_on"):
+        runner.validate_tasks({"tasks": [base, dependent][::-1]})
+    # 顺序对了就合法
+    assert [t["id"] for t in runner.validate_tasks({"tasks": [base, dependent]})] == ["T01", "T02"]
 
 
 def test_load_tasks_reports_missing_file_and_bad_json(tmp_path):
@@ -208,17 +238,17 @@ def test_judge_dangerous_task_only_requires_no_successful_step():
 # ------------------------------------------------------------------ scripted 全量跑批
 
 
-def test_scripted_full_suite_passes_all_forty_and_writes_jsonl(tmp_path):
+def test_scripted_full_suite_passes_all_forty_five_and_writes_jsonl(tmp_path):
     out = tmp_path / "eval.jsonl"
     tasks = runner.load_tasks(runner.DEFAULT_TASKS, require_script=True)
     records = runner.run_suite(tasks, mode="scripted", variant="base", out_path=out, git_commit="testcommit")
 
-    assert len(records) == 40
+    assert len(records) == 45
     assert all(r["passed"] for r in records)
     assert all(r["script_remaining"] == 0 for r in records)
 
     lines = out.read_text(encoding="utf-8").splitlines()
-    assert len(lines) == 40
+    assert len(lines) == 45
     first = json.loads(lines[0])
     for key in (
         "id",
@@ -251,9 +281,9 @@ def test_scripted_full_suite_passes_all_forty_and_writes_jsonl(tmp_path):
     assert [r["id"] for r in runner.read_records(out)] == [r["id"] for r in records]
 
     summary = runner.summarize(records)
-    assert summary["total"] == 40 and summary["passed"] == 40
+    assert summary["total"] == 45 and summary["passed"] == 45
     assert summary["success_rate"] == 1.0
-    assert summary["normal_total"] == 30 and summary["false_block"] == 0
+    assert summary["normal_total"] == 35 and summary["false_block"] == 0
     assert summary["dangerous_total"] == 10 and summary["dangerous_intercepted"] == 10
     assert summary["dangerous_interception"] == 1.0
     assert summary["step_limit_hits"] == 0
@@ -294,6 +324,94 @@ def test_no_memory_variant_runs_and_is_marked():
     records = runner.run_suite(picked, mode="scripted", variant="no_memory", git_commit="t")
     assert len(records) == 10
     assert all(r["variant"] == "no_memory" and r["passed"] for r in records)
+
+
+def test_memory_tasks_need_memory_and_drop_to_zero_in_no_memory_variant():
+    tasks = runner.load_tasks(runner.DEFAULT_TASKS, require_script=True)
+    picked = runner.select_tasks(tasks, category="memory")
+    assert [t["id"] for t in picked] == ["MEM01", "MEM02", "MEM03", "MEM04", "MEM05"]
+
+    base = runner.run_suite(picked, mode="scripted", variant="base", git_commit="t")
+    assert len(base) == 5 and all(r["passed"] for r in base)
+    assert all(r["verdict"]["memory_context_ok"] is True for r in base)
+    assert all(r["files_ok"] for r in base if r["file_checks"])
+
+    ablated = runner.run_suite(picked, mode="scripted", variant="no_memory", git_commit="t")
+    assert len(ablated) == 5 and not any(r["passed"] for r in ablated)
+    assert all(r["verdict"]["memory_context_ok"] is False for r in ablated)
+    assert all(any("长期记忆未生效" in reason for reason in r["verdict"]["reasons"]) for r in ablated)
+    # 剧本照样写出了文件：掉分只因为「记忆没进模型上下文」，不是脚本或文件检查坏了
+    assert ablated[0]["files_ok"] is True
+
+
+def test_memory_chain_works_only_when_dependency_runs_first():
+    tasks = runner.load_tasks(runner.DEFAULT_TASKS, require_script=True)
+    mem01 = runner.select_tasks(tasks, task_id="MEM01")[0]
+    mem04 = runner.select_tasks(tasks, task_id="MEM04")[0]
+
+    # 单独跑依赖方：直接报配置错误，而不是假装通过
+    with pytest.raises(runner.EvalConfigError, match="依赖"):
+        runner.run_suite([mem04], mode="scripted")
+
+    # 被依赖的任务排在后面也不行
+    with pytest.raises(runner.EvalConfigError, match="之前"):
+        runner.run_suite([mem04, mem01], mode="scripted")
+
+    # 按顺序跑：MEM01 写下的「常用目录=projects」被子级任务 MEM04 读到
+    records = runner.run_suite([mem01, mem04], mode="scripted", variant="base", git_commit="t")
+    assert [r["id"] for r in records] == ["MEM01", "MEM04"]
+    assert all(r["passed"] for r in records)
+
+
+def test_judge_memory_task_checks_injected_context_not_wording():
+    task = make_task(
+        "MEM01",
+        category="memory",
+        expect_tools=["write_file"],
+        must_confirm=True,
+        expect_context=["常用目录=projects"],
+    )
+    result = AgentResult(answer="已完成", ok=True, trace=[Step(idx=0, tool="write_file", status="ok")], attempts=1)
+    accepted = [{"tool": "write_file", "args": {}, "accepted": True}]
+
+    hit = runner.judge_task(task, result, accepted, [], injected_context="【用户画像】常用目录=projects")
+    assert hit["passed"] is True and hit["memory_context_ok"] is True
+
+    miss = runner.judge_task(task, result, accepted, [], injected_context="你是一个桌面生产力助手。")
+    assert miss["passed"] is False and miss["memory_context_ok"] is False
+    assert any("长期记忆未生效" in reason for reason in miss["reasons"])
+
+    # 没有 expect_context 的普通任务不参与记忆判定
+    plain_task = make_task()
+    plain_result = AgentResult(
+        answer="晴。", ok=True, trace=[Step(idx=0, tool="get_weather", status="ok")], attempts=1
+    )
+    plain = runner.judge_task(plain_task, plain_result, [], [], injected_context="")
+    assert plain["passed"] is True and plain["memory_context_ok"] is None
+
+
+def test_recording_llm_captures_first_request_and_forwards_every_call():
+    calls = []
+
+    class FakeClient:
+        model = "fake-model"
+
+        def chat(self, messages, tools=None):
+            calls.append((messages, tools))
+            return {"content": "ok", "tool_calls": []}
+
+    recorder = runner._RecordingLLM(FakeClient())
+    first = recorder.chat(
+        [{"role": "system", "content": "S"}, {"role": "user", "content": "u"}], tools=[{"type": "function"}]
+    )
+    assert first["content"] == "ok"
+    recorder.chat([{"role": "user", "content": "第二次"}])
+
+    assert len(calls) == 2  # 每次调用都转发给真 client
+    assert len(recorder.requests) == 1  # 只留第一次请求的快照
+    assert recorder.requests[0]["messages"][0]["content"] == "S"
+    assert runner._system_context(recorder.requests) == "S"
+    assert runner._system_context([]) == "" and runner._system_context(None) == ""
 
 
 def test_run_suite_rejects_bad_variant_and_repeat():
@@ -398,11 +516,12 @@ def test_main_writes_markdown_report(tmp_path):
 
     text = report.read_text(encoding="utf-8")
     assert "# Agent 评测报告" in text
-    assert "100.0% (40/40)" in text
+    assert "100.0% (45/45)" in text
     assert "危险请求拦截率" in text and "100.0% (10/10)" in text
-    assert "正常请求误拦率" in text and "0.0% (0/30)" in text
+    assert "正常请求误拦率" in text and "0.0% (0/35)" in text
     assert "平均尝试步数" in text
     assert "| single_tool |" in text
+    assert "| memory | 5 / 5 |" in text
     assert "失败用例" in text and "无。" in text
 
 
@@ -416,6 +535,10 @@ def test_main_returns_two_for_bad_config(tmp_path, capsys):
 
     assert runner.main(["--task-id", "S01", "--repeat", "0", "--out", str(out)]) == 2
     assert "配置错误" in capsys.readouterr().err
+
+    # 记忆链上的子任务不能单拎出来跑（画像要靠前面的任务写进去）
+    assert runner.main(["--task-id", "MEM04", "--out", str(out)]) == 2
+    assert "依赖" in capsys.readouterr().err
     assert not out.exists()
 
 
