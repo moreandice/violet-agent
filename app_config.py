@@ -35,7 +35,10 @@ for _directory in (DATA_DIR, LOG_DIR, CACHE_DIR, TTS_OUTPUT_DIR, WORKSPACE_DIR):
 
 # ------------------------------------------------------------ 环境变量
 
-load_dotenv(CONFIG_FILE)
+# override=True：config.env 是本项目配置的唯一真相源。默认的 override=False 会让
+# 系统里残留的同名环境变量（如早先为火山方舟设置的 ARK_API_KEY）悄悄盖住 config.env，
+# 出现「明明改了 config.env 却还走旧 key/旧地址」的假象。
+load_dotenv(CONFIG_FILE, override=True)
 
 
 def _text(name: str, default: str = "") -> str:
