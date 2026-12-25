@@ -104,7 +104,7 @@ python main.py                            # 真正启动桌面宠物
 
 | 命令 | 结果 |
 |---|---|
-| `python -m pytest tests\test_m4_e2e.py -q` | 未装 `python-docx` 时 2 skipped；装好后 2 passed（文档链路离线 E2E） |
+| `python -m pytest tests\test_m4_e2e.py -q` | 2 passed（需 `python-docx`；已装 1.2.0，未装时这 2 条自动 skipped） |
 | `python -m core.llm_api` | `[LLM] ok 8.72s model=doubao-seed-2-0-lite-260428 tokens=521` → `探针通过` |
 | `python smoke_ui.py` | `WINDOW OK idle_null=False …` → `CLOSED OK`，exit=0 |
 | `python main.py` | 需在真实桌面上人工确认（置顶、透明、拖拽、录一句语音） |
