@@ -2,7 +2,7 @@ r"""工具层回归测试（离线、可重复）。
 
 覆盖三块：
 - tools.base：clip / ToolResult.to_message / safe_run 的校验、异常包装、强制超时；
-- tools.registry：注册不变量（fail-fast）与 build_registry 的 7 个内置工具；
+- tools.registry：注册不变量（fail-fast）与 build_registry 的 12 个内置工具；
 - tools.impl：文件沙箱（正常路径 + 边界）与联网工具适配器（用 fake crawler，不联网）。
 
 运行：
@@ -162,7 +162,7 @@ def test_safe_run_sets_elapsed_and_passes_args():
 # ------------------------------------------------------------ registry
 
 
-def test_build_registry_has_seven_tools_in_stable_order():
+def test_build_registry_has_twelve_tools_in_stable_order():
     reg = build_registry()
     assert reg.names() == [
         "get_weather",
@@ -172,8 +172,13 @@ def test_build_registry_has_seven_tools_in_stable_order():
         "read_file",
         "search_files",
         "write_file",
+        "document_writer",
+        "clipboard_reader",
+        "clipboard_writer",
+        "describe_image",
+        "ocr_image",
     ]
-    assert len(reg) == 7
+    assert len(reg) == 12
 
     for name in reg.names():
         assert name in reg
@@ -181,13 +186,16 @@ def test_build_registry_has_seven_tools_in_stable_order():
     assert reg.get("不存在的工具") is None
 
     risky = [t.name for t in reg if t.requires_confirmation]
-    assert risky == ["write_file"]  # 只有 L3 需要确认
+    assert risky == ["write_file", "document_writer"]  # 只有 L3 需要确认；L2 只告知
+
+    notice_only = [t.name for t in reg if t.permission == "L2"]
+    assert notice_only == ["clipboard_writer"]
 
 
 def test_registry_schemas_are_json_serializable_and_match_names():
     reg = build_registry()
     schemas = reg.schemas()
-    assert len(schemas) == 7
+    assert len(schemas) == 12
     dumped = json.dumps(schemas, ensure_ascii=False)
     assert "get_weather" in dumped
 
@@ -230,7 +238,7 @@ def test_registry_rejects_invalid_tool_definitions(override, exc, needle):
 
 def test_registry_clear_and_syntax_sugar():
     reg = build_registry()
-    assert len(reg) == 7
+    assert len(reg) == 12
     reg.clear()
     assert len(reg) == 0
     assert reg.names() == []

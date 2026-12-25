@@ -72,6 +72,38 @@ class WriteNoteTool(BaseTool):
         return ToolResult(ok=True, output=f"已写入：{note}")
 
 
+class NoticeNoteTool(BaseTool):
+    """L2：可撤销写，执行前只告知、不弹确认。"""
+
+    name = "notice_note"
+    description = "测试用 L2 写入工具"
+    args_schema = NoteArgs
+    permission = "L2"
+    timeout = 5.0
+
+    def __init__(self) -> None:
+        self.writes: list[dict] = []
+
+    def run(self, note: str = "") -> ToolResult:
+        self.writes.append({"note": note})
+        return ToolResult(ok=True, output=f"已写入：{note}")
+
+
+class ArtifactNoteTool(NoticeNoteTool):
+    """执行成功时把产物路径填进 ToolResult.artifacts（模拟 write_file / document_writer）。"""
+
+    name = "artifact_note"
+    description = "测试用产出文件工具"
+
+    def run(self, note: str = "") -> ToolResult:
+        self.writes.append({"note": note})
+        return ToolResult(
+            ok=True,
+            output="已生成文件",
+            artifacts=[f"D:/out/{note or 'a'}.txt"],
+        )
+
+
 class SlowTool(BaseTool):
     """会挂住的工具：safe_run 的 timeout=0.05 到点必须强制返回。"""
 
@@ -310,6 +342,73 @@ def test_l1_tool_never_asks_for_confirmation():
 
     loop, _, _ = make_loop([reply_tool("echo", {"text": "hi"}), reply_text("ok")], confirm=confirm)
     assert loop.run("x").trace[0].status == "ok"
+
+
+def test_l2_tool_sends_notice_before_running_and_never_asks_confirm():
+    note = NoticeNoteTool()
+    notices: list[tuple[str, dict, int]] = []
+
+    def confirm(name: str, args: dict) -> bool:  # L2 不应该走确认
+        raise AssertionError("L2 工具不应该触发 L3 确认")
+
+    def on_notice(name: str, args: dict) -> None:
+        # 记录「告知发生时工具还没执行」，确保是执行前告知
+        notices.append((name, args, len(note.writes)))
+
+    loop, _, _ = make_loop(
+        [reply_tool("notice_note", {"note": "hi"}), reply_text("已复制")],
+        note,
+        confirm=confirm,
+        on_notice=on_notice,
+    )
+    res = loop.run("写个备注")
+
+    assert notices == [("notice_note", {"note": "hi"}, 0)]
+    assert note.writes == [{"note": "hi"}]
+    assert res.trace[0].status == "ok" and res.trace[0].result == "已写入：hi"
+
+
+def test_broken_notice_callback_does_not_block_l2_tool():
+    note = NoticeNoteTool()
+
+    def broken_notice(name: str, args: dict) -> None:
+        raise RuntimeError("侧栏通知坏了")
+
+    loop, _, _ = make_loop(
+        [reply_tool("notice_note", {"note": "hi"}), reply_text("已复制")],
+        note,
+        on_notice=broken_notice,
+    )
+    res = loop.run("写个备注")
+
+    assert note.writes == [{"note": "hi"}]
+    assert res.trace[0].status == "ok"
+
+
+def test_tool_artifacts_are_carried_into_step_callback_and_trace():
+    tool = ArtifactNoteTool()
+    seen: list[Step] = []
+    loop, _, _ = make_loop(
+        [reply_tool("artifact_note", {"note": "周报"}), reply_text("已生成")],
+        tool,
+        on_step=seen.append,
+    )
+    res = loop.run("生成周报")
+
+    expected = ["D:/out/周报.txt"]
+    assert res.ok is True
+    assert res.trace[0].artifacts == expected          # trace 里带路径
+    assert seen[0].artifacts == expected               # on_step 回调拿到的 Step 也带
+    assert res.to_dict()["steps"][0]["artifacts"] == expected  # 落 JSONL 的 dict 也带
+    # 产物只走「数据通道」：回填给模型的 tool 消息里不出现 artifact 路径
+    assert "D:/out/" not in res.trace[0].result
+
+
+def test_steps_without_artifacts_default_to_empty_list():
+    loop, _, _ = make_loop([reply_tool("echo", {"text": "hi"}), reply_text("ok")])
+    res = loop.run("x")
+    assert res.trace[0].artifacts == []
+    assert res.to_dict()["steps"][0]["artifacts"] == []
 
 
 def test_confirm_callback_exception_counts_as_rejection():

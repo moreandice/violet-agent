@@ -9,8 +9,9 @@ from __future__ import annotations
 import html
 import json
 import threading
+from pathlib import Path
 
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QAction, QFont
 from PyQt6.QtWidgets import (
     QHBoxLayout,
@@ -18,6 +19,7 @@ from PyQt6.QtWidgets import (
     QMainWindow,
     QMenu,
     QPushButton,
+    QTextBrowser,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -27,15 +29,28 @@ import app_config
 import runtime
 from agent.trace import AgentResult, JsonlTrace
 from core.logging_setup import logger
-from core.tts import check_api, speak, translate_for_tts
+from core.tts import check_api, speak, summarize_for_tts, translate_for_tts
 import core.tts as tts_mod
 from memory.long_term import LongTermMemory
 from memory.reflection import ReflectionStore
 from memory.short_term import ShortTermMemory
+from ui.artifacts import artifact_card_html, open_artifact
+from ui.hotkey import GlobalHotkey
+from ui.screenshot import (
+    DEFAULT_SCREENSHOT_QUESTION,
+    ScreenshotError,
+    build_screenshot_task,
+    capture_screen_image,
+    cleanup_screenshots,
+    clipboard_image,
+    save_screenshot,
+)
 from ui.workers import AgentWorker, ConfirmBridge
-from voice_input import start_listening, voice_input_async
+from voice_input import cancel_listening, start_listening, stop_listening
 
 TYPEWRITER_INTERVAL_MS = 50  # 每 50ms 打一个字
+SCREENSHOT_DELAY_MS = 200  # 先藏窗口，等桌面合成器重绘完再抓屏（太短可能把助手自己截进去）
+IDLE_INPUT_PLACEHOLDER = "输入对话，空格语音 | /ja日语 /zh汉语 | 截图 Ctrl+Alt+S / Ctrl+V贴图"
 
 # Step 状态 → (图标, 中文标签, 颜色)；status 原文也一并显示，方便验收与排查
 _STEP_DISPLAY = {
@@ -57,7 +72,7 @@ def _one_line(text: str, limit: int = _STEP_TEXT_LIMIT) -> str:
 
 
 class ChatHistoryWindow(QMainWindow):
-    """右侧半透明记录窗，用来观察系统在后台做了什么。"""
+    """右侧半透明记录窗：Step 尝试记录 + L2 告知 + 产物卡片（点击打开文件）。"""
 
     def __init__(self) -> None:
         super().__init__()
@@ -75,8 +90,12 @@ class ChatHistoryWindow(QMainWindow):
         layout = QVBoxLayout(central)
         layout.setContentsMargins(8, 8, 8, 8)
 
-        self.text_display = QTextEdit()
+        # 用 QTextBrowser 而不是 QTextEdit：它独有 anchorClicked 信号，产物卡片才能点
+        self.text_display = QTextBrowser()
         self.text_display.setReadOnly(True)
+        self.text_display.setOpenLinks(False)  # 点了别自己跳转（否则记录内容会被清掉）
+        self.text_display.setOpenExternalLinks(False)
+        self.text_display.anchorClicked.connect(self._on_anchor_clicked)
         self.text_display.setFont(QFont("微软雅黑", 11))
         self.text_display.setStyleSheet(
             "QTextEdit{background:qlineargradient(x1:0,y1:0,x2:0,y2:1,"
@@ -117,6 +136,17 @@ class ChatHistoryWindow(QMainWindow):
             f'<span style="color:#4a4038;">{html.escape(_one_line(str(result_text)))}</span>'
         )
         self.text_display.append(f"{head}<br>{body}")
+        # 产物卡片：工具写出了哪些文件（write_file / document_writer），点文件名用默认程序打开
+        for path in step.get("artifacts") or []:
+            self.text_display.append(artifact_card_html(str(path)))
+
+    def _on_anchor_clicked(self, url: QUrl) -> None:
+        """主线程槽：产物卡片被点 → 用系统默认程序打开；打不开就把原因写在侧栏。"""
+        ok, message = open_artifact(url.toLocalFile())
+        if ok:
+            logger.info(f"[chat] {message}")
+            return
+        self.append(f'<span style="color:#c62828;">【产物】{html.escape(message)}</span>')
 
     def eventFilter(self, obj, event) -> bool:
         if (
@@ -131,6 +161,7 @@ class ChatHistoryWindow(QMainWindow):
 class ChatWindow(QMainWindow):
     play_started = pyqtSignal(str)
     voice_result = pyqtSignal(str)
+    voice_partial = pyqtSignal(str)  # 伪流式增量文本（后台线程 emit → 主线程槽）
 
     def __init__(self, mascot_window) -> None:
         super().__init__()
@@ -140,10 +171,15 @@ class ChatWindow(QMainWindow):
 
         self.play_started.connect(self._on_play_started)
         self.voice_result.connect(self._on_voice_result)
+        self.voice_partial.connect(self._on_voice_partial)
         self._bind_tts_log()
 
         self._worker: AgentWorker | None = None
         self._pending_task = ""
+        # 截图链路：待发送截图路径 / 是否正在“隐藏→截屏→恢复”中
+        self._pending_screenshot: str | None = None
+        self._screenshot_in_progress = False
+        self._hotkey: GlobalHotkey | None = None
         # 新 Agent 链路自己的短期记忆：只保存最近成功的最终问答，不与 runtime.history 混用
         self._memory = ShortTermMemory()
         # 长期记忆（SQLite 画像 + FTS5 经验库）：默认 data/memory.db；初始化失败就按无记忆运行
@@ -162,6 +198,9 @@ class ChatWindow(QMainWindow):
         self._bridge = ConfirmBridge(self)
         self._tracer = JsonlTrace()
         self.is_recording = False
+        # 语音伪流式：已经推进输入框的半截草稿 / 本次语音是否已出过终稿（防松键重复发送）
+        self._voice_partial_text = ""
+        self._voice_final_seen = False
 
         # 让主窗口能接收键盘事件，否则 "按住空格说话" 不会触发
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -203,7 +242,7 @@ class ChatWindow(QMainWindow):
         layout.addWidget(self.reply_display)
 
         self.input_box = QLineEdit()
-        self.input_box.setPlaceholderText("输入对话，/ja切换日语 /zh切换汉语")
+        self.input_box.setPlaceholderText(IDLE_INPUT_PLACEHOLDER)
         self.input_box.setStyleSheet(
             "QLineEdit{background:rgba(255,255,255,0.88);"
             "border:1px solid rgba(200,190,210,0.6);border-radius:10px;"
@@ -212,9 +251,12 @@ class ChatWindow(QMainWindow):
             "background:rgba(255,255,255,0.96);}"
         )
         self.input_box.returnPressed.connect(self.send_message)
+        # Ctrl+V 贴图：剪贴板里是图片就接成待发截图（否则照常粘贴文字），见 eventFilter
+        self.input_box.installEventFilter(self)
         layout.addWidget(self.input_box)
 
         check_api()  # 启动时探一次 GPT-SoVITS 服务，日志里能看到连没连上
+        self._setup_hotkey()
         self.setFocus()
 
     # ------------------------------------------------------------ 焦点
@@ -232,6 +274,8 @@ class ChatWindow(QMainWindow):
 
         if event.key() == Qt.Key.Key_Escape and self.is_recording:
             self.is_recording = False
+            cancel_listening()  # 作废本次会话：录音线程退出，终稿不再回调
+            self._clear_voice_partial()
             self.reply_display.setPlainText("已取消语音输入")
             self._log_history("【语音】已取消本次语音输入\n")
             event.accept()
@@ -239,8 +283,15 @@ class ChatWindow(QMainWindow):
 
         if event.key() == Qt.Key.Key_Space and not self.is_recording:
             self.is_recording = True
-            start_listening()
-            self.reply_display.setPlainText("按住空格说话，松开发送 | ESC取消")
+            self._voice_final_seen = False
+            self._voice_partial_text = ""
+            start_listening(
+                on_partial=self._voice_partial_callback,
+                on_final=self._voice_callback,
+            )
+            self.reply_display.setPlainText(
+                "按住空格说话，说完停顿 0.8 秒或松开发送 | ESC 取消"
+            )
             self._log_history("【语音】开始收音...\n")
             event.accept()
             return
@@ -255,10 +306,13 @@ class ChatWindow(QMainWindow):
             return
 
         if event.key() == Qt.Key.Key_Space and self.is_recording:
-            self.reply_display.setPlainText("正在识别语音...")
-            self._log_history("【语音】停止收音，识别中...\n")
-            voice_input_async(self._voice_callback)
             self.is_recording = False
+            if not self._voice_final_seen:
+                # 还没出终稿（静音端点没触发）：让收音线程收尾，终稿经 voice_result 送回
+                self.reply_display.setPlainText("正在识别语音...")
+                self._log_history("【语音】停止收音，识别中...\n")
+                stop_listening()
+            # 终稿若已在按住期间由静音端点自动送达并发送，松开按键就不再重复处理
             event.accept()
             return
 
@@ -266,15 +320,36 @@ class ChatWindow(QMainWindow):
 
     # -------------------------------------------------------- 语音回调
 
+    def _voice_partial_callback(self, text: str) -> None:
+        """收音线程的增量回调：只转成 Qt 信号（跨线程不能直接碰控件）。"""
+        self.voice_partial.emit(text)
+
     def _voice_callback(self, text: str) -> None:
+        """收音线程的终稿回调（静音断句 / 松开空格 / 识别失败都走这里）。"""
         self.voice_result.emit(text)
 
+    def _on_voice_partial(self, text: str) -> None:
+        """主线程槽：边说边把增量文本推进输入框（只显示，不发送）。"""
+        if not self.is_recording:
+            return
+        self._voice_partial_text = text
+        self.input_box.setText(text)
+
+    def _clear_voice_partial(self) -> None:
+        """清掉伪流式留在输入框里的半截草稿（用户自己打的字不动）。"""
+        if self._voice_partial_text and self.input_box.text() == self._voice_partial_text:
+            self.input_box.clear()
+        self._voice_partial_text = ""
+
     def _on_voice_result(self, text: str) -> None:
-        fail_words = ["未检测到", "无法识别", "网络异常", "出错"]
+        self._voice_final_seen = True
+        fail_words = ["未检测到", "无法识别", "网络异常", "出错", "未找到"]
         if any(word in text for word in fail_words):
             self.reply_display.setPlainText(f"语音识别失败：{text}")
             self._log_history(f"【语音失败】{text}\n")
+            self._clear_voice_partial()
             return
+        self._voice_partial_text = ""
         self.input_box.setText(text)
         self.send_message()
 
@@ -293,6 +368,11 @@ class ChatWindow(QMainWindow):
         chat_action.setChecked(not self.isVisible())
         chat_action.triggered.connect(self.toggle_chat)
         menu.addAction(chat_action)
+
+        # 第二个截图入口：系统截图（Win+Shift+S）→ 回输入框 Ctrl+V 贴图（等价于菜单这一项）
+        paste_action = QAction("贴入剪贴板图片", self)
+        paste_action.triggered.connect(lambda: self._attach_clipboard_image())
+        menu.addAction(paste_action)
 
         menu.exec(self.menu_btn.mapToGlobal(self.menu_btn.rect().bottomLeft()))
 
@@ -318,17 +398,155 @@ class ChatWindow(QMainWindow):
     def _log_history(self, msg: str) -> None:
         self.history_win.append(msg)
 
+    # -------------------------------------------------------- 全局截图热键
+
+    def _setup_hotkey(self) -> None:
+        """在窗口初始化时注册全局截图热键；失败只提示，不影响聊天主链路。"""
+        hotkey = GlobalHotkey(app_config.SCREENSHOT_HOTKEY, self)
+        # 信号从热键后台线程发出；Qt 会把槽排队到主线程，trigger_screenshot 才能碰窗口/QScreen
+        hotkey.activated.connect(self.trigger_screenshot)
+        ok, reason = hotkey.start()
+        if ok:
+            self._hotkey = hotkey
+            self._log_history(
+                f"【热键】{app_config.SCREENSHOT_HOTKEY} 已就绪：按一下截图，再输入问题或直接回车。\n"
+            )
+            return
+        logger.warning(f"[chat] 全局截图热键不可用: {reason}")
+        self._log_history(f"【热键】不可用：{reason}\n")
+        hotkey.deleteLater()
+
+    def trigger_screenshot(self) -> None:
+        """主线程入口：藏起助手 → 等一帧 → 抓主屏 → 落盘 → 恢复窗口并记住待发截图。
+
+        这是热键槽，也可以从菜单/测试直接调用。真正的抓屏放在 ``_finish_screenshot``，
+        由 ``QTimer.singleShot`` 延后一点执行，给系统时间把“立绘 / 对话框 / 侧栏”从画面上擦掉。
+        """
+        if self._screenshot_in_progress:
+            return
+        if self._worker is not None and self._worker.isRunning():
+            self.reply_display.setPlainText("截图前请先等当前任务完成。")
+            self._log_history("【截图】当前 Agent 任务还在执行，本次不截屏。\n")
+            return
+
+        self._screenshot_in_progress = True
+        history_was_visible = self.history_win.isVisible()
+        mascot_was_visible = self.mascot_win.isVisible()
+
+        # 助手几个窗口都是置顶窗，不藏起来一定会挡住要截的报错/网页
+        self.hide()
+        self.history_win.hide()
+        self.mascot_win.hide()
+
+        QTimer.singleShot(
+            SCREENSHOT_DELAY_MS,
+            lambda: self._finish_screenshot(history_was_visible, mascot_was_visible),
+        )
+
+    def _finish_screenshot(self, history_was_visible: bool, mascot_was_visible: bool) -> None:
+        """延迟后的主线程真正抓屏；无论成功失败都恢复窗口。"""
+        error_message = ""
+        saved_path: Path | None = None
+        try:
+            image = capture_screen_image()
+            saved_path = save_screenshot(image)
+            cleanup_screenshots()
+        except (ScreenshotError, OSError) as err:
+            error_message = str(err)
+        except Exception as err:  # 极端情况（显卡驱动/Qt 异常）也不能让窗口一直隐身
+            logger.exception("[chat] 截屏出现未预期异常")
+            error_message = f"截屏失败：{type(err).__name__}: {err}"
+        finally:
+            # 截图完成后用户要接着提问，所以聊天框始终恢复显示（哪怕原本是隐藏的）；
+            # 侧栏和立绘恢复成截图前的可见状态，不擅自改用户设置。
+            self.show()
+            self.raise_()
+            self.activateWindow()
+            if history_was_visible:
+                self.history_win.show()
+            if mascot_was_visible:
+                self.mascot_win.show()
+            self._screenshot_in_progress = False
+
+        if saved_path is not None:
+            self._pending_screenshot = str(saved_path)
+            self.input_box.setEnabled(True)
+            self.input_box.setPlaceholderText("截图已就绪：输入问题后回车（空着直接回车用默认问题）")
+            self.input_box.setFocus()
+            self._log_history(
+                f"【截图】已保存：{saved_path.name}，等待发送；输入问题后回车即可（直接回车用默认问题）。\n"
+            )
+            return
+
+        self._log_history(f"【截图失败】{error_message}\n")
+        self.reply_display.setPlainText(f"截图失败：{error_message}")
+        if self._pending_screenshot is None:
+            self.input_box.setPlaceholderText(IDLE_INPUT_PLACEHOLDER)
+        self.input_box.setFocus()
+
+    # -------------------------------------------------------- 剪贴板贴图
+
+    def eventFilter(self, obj, event) -> bool:
+        """输入框上的 Ctrl+V：剪贴板里是图片就接成待发截图；是文字就放行默认粘贴。
+
+        这样系统截图（Win+Shift+S，框选/窗口/标注都比抓主屏顺手）也能一键进同一条
+        describe_image 链路：截完回输入框按 Ctrl+V → 输入框提示「截图已就绪」→ 回车发送。
+        """
+        if obj is self.input_box and event.type() == event.Type.KeyPress:
+            if (
+                event.key() == Qt.Key.Key_V
+                and event.modifiers() & Qt.KeyboardModifier.ControlModifier
+                and self._attach_clipboard_image()
+            ):
+                return True  # 已按图片处理：吞掉事件，别让 QLineEdit 再把图片当文本粘贴
+        return super().eventFilter(obj, event)
+
+    def _attach_clipboard_image(self) -> bool:
+        """把剪贴板里的图片接成「待发截图」，返回是否真的接上了（没图返回 False）。"""
+        if self._worker is not None and self._worker.isRunning():
+            self._log_history("【截图】当前 Agent 任务还在执行，本次不贴图。\n")
+            return False
+
+        image = clipboard_image()
+        if image is None:
+            return False  # 剪贴板里没有图片：让 Ctrl+V 照常粘贴文字
+
+        try:
+            saved_path = save_screenshot(image)
+            cleanup_screenshots()
+        except (ScreenshotError, OSError) as err:
+            self._log_history(f"【截图失败】{err}\n")
+            self.reply_display.setPlainText(f"贴图失败：{err}")
+            return True
+
+        self._pending_screenshot = str(saved_path)
+        self.input_box.setEnabled(True)
+        self.input_box.setPlaceholderText("截图已就绪：输入问题后回车（空着直接回车用默认问题）")
+        self.input_box.setFocus()
+        self._log_history(
+            f"【截图】已从剪贴板读取图片：{saved_path.name}，等待发送；输入问题后回车即可（直接回车用默认问题）。\n"
+        )
+        return True
+
     # -------------------------------------------------------- 发送消息
 
     def send_message(self) -> None:
+        """把输入框内容（或待发截图）送进 AgentWorker；纯命令仍走原逻辑。"""
+        if self._worker is not None and self._worker.isRunning():
+            # 语音输入不经过被禁用的输入框，可能在上一条还没跑完时送进来：挡在这里
+            self._log_history("【提示】上一条任务还在执行，本次消息未发送。\n")
+            return
         user_text = self.input_box.text().strip()
-        if not user_text:
+        pending = self._pending_screenshot
+        if not user_text and not pending:
             return
 
-        self._log_history(f"你：{user_text}")
+        # 有截图但没文字时，回车用默认问题；记忆里存用户的问题，不存内部附件提示
+        display_text = user_text or DEFAULT_SCREENSHOT_QUESTION
+        self._log_history(f"你：{display_text}")
         self.input_box.clear()
 
-        # 指令：退出
+        # 指令：退出（有截图时也按指令处理，不把“退出”当成看图问题）
         if user_text == "退出":
             self.history_win.close()
             self.mascot_win.close()
@@ -363,13 +581,21 @@ class ChatWindow(QMainWindow):
             self._log_history("【系统】朗读切换为汉语\n")
             return
 
+        # 文本模型看不到图片本身：把路径和“先调 describe_image”的提示拼进 task。
+        # 这一步只发生在 UI → AgentWorker 的边界；短期记忆仍只保存用户问题（display_text）。
+        agent_task = user_text
+        if pending:
+            agent_task = build_screenshot_task(user_text, pending)
+            self._pending_screenshot = None
+            self._log_history(f"【截图】已随本条消息发送：{Path(pending).name}\n")
+
         # 第 2 周：切到 ReAct 主循环；循环在 QThread 里跑，不阻塞 UI。
         self.input_box.setEnabled(False)
         self.input_box.setPlaceholderText("薇尔莉特正在书写中...")
         self.mascot_win.switch_think()
-        self._pending_task = user_text
+        self._pending_task = display_text if pending else user_text
         self._worker = AgentWorker(
-            user_text,
+            agent_task,
             system_prompt=runtime.get_full_prompt(),
             history=self._memory.messages(),
             memory=self._long_term,
@@ -378,6 +604,7 @@ class ChatWindow(QMainWindow):
             tracer=self._tracer,
         )
         self._worker.step_ready.connect(self._on_step)
+        self._worker.notice_ready.connect(self._on_notice)
         self._worker.result_ready.connect(self._on_result)
         self._worker.error_ready.connect(self._on_error)
         self._worker.start()
@@ -387,6 +614,16 @@ class ChatWindow(QMainWindow):
     def _on_step(self, step: dict) -> None:
         """主线程槽：每完成一次工具尝试，侧栏追加一条带状态的记录。"""
         self.history_win.append_step(step)
+
+    def _on_notice(self, tool_name: str, args: dict) -> None:
+        """主线程槽：L2 可撤销写工具执行前，在侧栏发一条告知。"""
+        try:
+            args_text = json.dumps(args, ensure_ascii=False, sort_keys=True, default=str)
+        except (TypeError, ValueError):
+            args_text = str(args)
+        self._log_history(
+            f"【告知】即将执行 L2 可撤销操作：{tool_name}｜参数：{_one_line(args_text)}\n"
+        )
 
     def _on_result(self, result: AgentResult) -> None:
         """主线程槽：Agent 任务结束（成功走回复；失败显示兜底文案并留技术日志）。"""
@@ -410,12 +647,14 @@ class ChatWindow(QMainWindow):
         self._log_history(f"薇尔莉特：{answer}\n")
 
         if app_config.ENABLE_TTS:
+            # 摘要播报：只念前两句（≤80 字）；回复区 / 侧栏仍显示全文
+            spoken = summarize_for_tts(answer)
             if runtime.tts_lang == "ja" and not any(
-                "\u3040" <= c <= "\u30ff" for c in answer
+                "\u3040" <= c <= "\u30ff" for c in spoken
             ):
-                text_speak, actual_lang = translate_for_tts(answer, runtime.tts_lang)
+                text_speak, actual_lang = translate_for_tts(spoken, runtime.tts_lang)
             else:
-                text_speak, actual_lang = answer, runtime.tts_lang
+                text_speak, actual_lang = spoken, runtime.tts_lang
 
             played = threading.Event()
 
@@ -468,5 +707,12 @@ class ChatWindow(QMainWindow):
 
     def _restore_input(self) -> None:
         self.input_box.setEnabled(True)
-        self.input_box.setPlaceholderText("输入对话，空格语音 | /ja日语 /zh汉语")
+        self.input_box.setPlaceholderText(IDLE_INPUT_PLACEHOLDER)
         self.setFocus()
+
+    def closeEvent(self, event) -> None:
+        """窗口关闭时注销 Windows 全局热键，避免后台消息线程泄漏。"""
+        if self._hotkey is not None:
+            self._hotkey.stop()
+            self._hotkey = None
+        super().closeEvent(event)

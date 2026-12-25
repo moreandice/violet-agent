@@ -9,14 +9,13 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from pydantic import BaseModel
 from PyQt6.QtCore import (
-    QCoreApplication,
     QEventLoop,
     QObject,
     QThread,
     QTimer,
     pyqtSlot,
 )
-from PyQt6.QtWidgets import QMessageBox
+from PyQt6.QtWidgets import QApplication, QMessageBox
 
 from agent.trace import AgentResult
 from eval.mock_llm import ScriptedLLM, reply_text, reply_tool
@@ -63,6 +62,14 @@ class WriteNoteTool(BaseTool):
     def run(self, note: str = "") -> ToolResult:
         self.writes.append({"note": note})
         return ToolResult(ok=True, output=f"已写入：{note}")
+
+
+class NoticeNoteTool(WriteNoteTool):
+    """L2：可撤销写，应该发 notice_ready 而不是走确认框。"""
+
+    name = "notice_note"
+    description = "测试用 L2 写入工具"
+    permission = "L2"
 
 
 def make_registry(*tools: BaseTool) -> ToolRegistry:
@@ -188,6 +195,54 @@ def test_agent_worker_uses_injected_confirm_for_l3():
     assert results[0].answer == "已取消，没有写入。"
 
 
+def test_agent_worker_emits_notice_for_l2_tool_before_step():
+    note = NoticeNoteTool()
+    llm = ScriptedLLM(
+        [reply_tool("notice_note", {"note": "hello"}), reply_text("已写入剪贴板类工具。")]
+    )
+    worker = AgentWorker(
+        "写一条 L2 备注",
+        llm=llm,
+        registry=make_registry(note),
+    )
+    notices: list[tuple[str, dict, int]] = []
+    steps: list[dict] = []
+    results: list[AgentResult] = []
+    worker.notice_ready.connect(
+        lambda name, args: notices.append((name, args, len(steps)))
+    )
+    worker.step_ready.connect(steps.append)
+    worker.result_ready.connect(results.append)
+
+    worker.run()
+
+    assert notices == [("notice_note", {"note": "hello"}, 0)]  # 告知发生在 Step 之前
+    assert note.writes == [{"note": "hello"}]
+    assert len(steps) == 1 and steps[0]["status"] == "ok"
+    assert len(results) == 1 and results[0].ok is True
+
+
+class ArtifactTool(EchoTool):
+    name = "artifact_echo"
+    description = "测试用带产物的工具"
+
+    def run(self, text: str = "") -> ToolResult:
+        self.calls.append({"text": text})
+        return ToolResult(ok=True, output="已写文件", artifacts=["D:/out/周报.docx"])
+
+
+def test_agent_worker_emits_step_payload_with_artifacts():
+    llm = ScriptedLLM([reply_tool("artifact_echo", {"text": "hi"}), reply_text("完成")])
+    worker = AgentWorker("写周报", llm=llm, registry=make_registry(ArtifactTool()))
+    steps: list[dict] = []
+    worker.step_ready.connect(steps.append)
+
+    worker.run()
+
+    assert len(steps) == 1
+    assert steps[0]["artifacts"] == ["D:/out/周报.docx"]
+
+
 def test_agent_worker_catches_construction_errors_into_error_ready():
     worker = AgentWorker(
         "x",
@@ -207,7 +262,8 @@ def test_agent_worker_catches_construction_errors_into_error_ready():
 
 def test_agent_worker_thread_delivers_signals_on_main_thread():
     """真实 QThread：工作线程 emit，主线程槽收到（QueuedConnection）。"""
-    app = QCoreApplication.instance() or QCoreApplication([])
+    # 用 QApplication（QCoreApplication 子类）：其他 UI 测试要建窗口控件，全局只能有一个应用对象
+    app = QApplication.instance() or QApplication([])
     main_thread = QThread.currentThread()
 
     class Receiver(QObject):

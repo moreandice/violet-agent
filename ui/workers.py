@@ -3,8 +3,9 @@
 Qt 的规矩是「控件只能在主线程动」。因此这里分两块：
 
 - ``AgentWorker(QThread)``：在工作线程里跑 ``AgentLoop.run(task)``，每记一条 Step
-  就 ``step_ready.emit(step.to_dict())``，任务结束再 ``result_ready.emit(result)``。
-  ``on_step`` 回调里**只 emit，不碰控件**；真正的追加文本发生在主线程槽函数里。
+  就 ``step_ready.emit(step.to_dict())``，L2 工具执行前发 ``notice_ready``，
+  任务结束再 ``result_ready.emit(result)``。
+  ``on_step`` / ``on_notice`` 回调里**只 emit，不碰控件**；真正的追加文本发生在主线程槽函数里。
 - ``ConfirmBridge(QObject)``：工作线程不能弹 QMessageBox，于是子线程用
   ``threading.Event`` 阻塞等待，信号 ``asked`` 排队到主线程弹窗；超时或异常
   一律按「拒绝」处理（fail-safe）。
@@ -121,6 +122,7 @@ class AgentWorker(QThread):
 
     信号（全部由工作线程发出，Qt 自动排队到接收者所在的主线程）：
     - ``step_ready(dict)``：每记完一条 Step 发一次，供侧栏实时刷新；
+    - ``notice_ready(str, dict)``：L2 可撤销写工具执行前发一条告知；
     - ``result_ready(object)``：任务结束发 ``AgentResult``（可能是 ok=False）；
     - ``error_ready(str)``：工作线程自身兜底异常（例如配置缺失）。
 
@@ -130,6 +132,7 @@ class AgentWorker(QThread):
     """
 
     step_ready = pyqtSignal(dict)
+    notice_ready = pyqtSignal(str, dict)
     result_ready = pyqtSignal(object)
     error_ready = pyqtSignal(str)
 
@@ -190,6 +193,7 @@ class AgentWorker(QThread):
                 registry,
                 guard=self._guard,
                 confirm=confirm,
+                on_notice=self._emit_notice,
                 on_step=self._emit_step,
                 tracer=self._tracer,
                 system_prompt=self._system_prompt,
@@ -206,6 +210,10 @@ class AgentWorker(QThread):
             self.error_ready.emit(str(err) or type(err).__name__)
             return
         self.result_ready.emit(result)
+
+    def _emit_notice(self, tool_name: str, args: dict[str, Any]) -> None:
+        # L2 告知：只发信号，由主线程决定怎么显示（不改动执行流程）
+        self.notice_ready.emit(str(tool_name), dict(args))
 
     def _emit_step(self, step: Step) -> None:
         # 只发信号；槽函数在主线程，绝不在这里直接 append 控件

@@ -12,6 +12,7 @@ import torch
 from dotenv import load_dotenv
 from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
 from functools import lru_cache
+from core.tts_summary import summarize_for_tts  # 摘要播报（纯文本工具，独立模块）
 
 TTS_SESSION = requests.Session()
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"

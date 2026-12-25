@@ -9,7 +9,7 @@
         if not resp["tool_calls"]:                  → 出口 1：模型给出最终答复（正常收尾）
         messages.append(assistant 带 tool_calls)    # 必须原样入历史，否则下一轮 400
         for call in resp["tool_calls"]:             # 一轮可能多个工具调用，逐个处理、逐个回填
-            step = _handle(call)                    # 五步：防护 → 解析 → 查工具 → 确认 → safe_run
+            step = _handle(call)                    # 五步：防护 → 解析 → 查工具 → 告知/确认 → safe_run
             attempts += 1 ; steps.append(step) ; messages.append(tool 消息，id 与 call.id 严格一致)
     else:                                           → 出口 2：attempts 到顶，任务中止
 
@@ -23,6 +23,10 @@
 - **防护放在解析之前**：被拦的调用连参数都不解析（省事，也避免被坏 JSON 干扰判定）。
 - **确认默认拒绝**：``confirm=None`` 时等价于 ``lambda t, a: False``（fail-safe）。
   没接 UI 就是拒绝，绝不会静默放行 L3 写操作。
+- **L2 只告知、不拦截**：``permission == "L2"`` 的工具执行前调用 ``on_notice``（UI 侧栏显示）；
+  回调异常只记日志，不影响执行；只有 L3 才走 ``confirm`` 确认。
+- **产物路径随 Step 回传**：成功执行后把 ``ToolResult.artifacts`` 抄进 ``Step.artifacts``，
+  这条 Step 经 ``on_step`` / trace 流到 UI，侧栏才能把「写出了哪个文件」渲染成可点击的产物卡片。
 - **循环不碰 Qt、不碰网络细节**：llm 与 confirm 都是注入进来的可调用对象（鸭子类型），
   测试时注入 ``ScriptedLLM`` 与 ``lambda n, a: False``，上线注入真 client 与 ConfirmBridge。
 - **run() 不向外抛异常**：模型调用失败 / 空回复 / 步数耗尽都折成 ``AgentResult(ok=False, error=...)``；
@@ -50,6 +54,7 @@ __all__ = [
     "LLM_ERROR_TEXT",
     "REJECTED_TEXT",
     "ConfirmCallback",
+    "NoticeCallback",
     "StepCallback",
 ]
 
@@ -68,6 +73,7 @@ UNKNOWN_TOOL_TEXT = "[未知工具] 没有名为「{name}」的工具。可用�
 MEMORY_SECTION_TITLE = "## 长期记忆（自动召回，仅供参考；与当前任务无关请忽略）"
 
 ConfirmCallback = Callable[[str, dict[str, Any]], bool]
+NoticeCallback = Callable[[str, dict[str, Any]], None]
 StepCallback = Callable[[Step], None]
 
 
@@ -155,6 +161,7 @@ class AgentLoop:
         *,
         guard: Guard | None = None,
         confirm: ConfirmCallback | None = None,
+        on_notice: NoticeCallback | None = None,
         on_step: StepCallback | None = None,
         tracer: JsonlTrace | None = None,
         system_prompt: str = "",
@@ -173,6 +180,8 @@ class AgentLoop:
             registry: ``ToolRegistry``；每次 chat 前用它的 ``schemas()`` 当 tools 参数。
             guard: 防护器，默认 ``Guard(max_steps=max_steps)``。
             confirm: ``confirm(tool_name, args) -> bool``；**不传 = 一律拒绝**（fail-safe）。
+            on_notice: L2 工具执行前的告知回调 ``on_notice(tool_name, args)``；不传只写日志，
+                回调抛异常会被吞掉，不影响执行（L2 是告知，不是确认）。
             on_step: 每记完一条 Step 就回调一次（给 UI 侧栏用）；回调里抛异常会被吞掉并记日志。
             tracer: ``JsonlTrace``；传了才落盘（测试里不传 → 不写文件、不碰磁盘）。
             system_prompt: 非空时作为第一条 system 消息；空串则消息列表直接从 user 开始。
@@ -192,6 +201,7 @@ class AgentLoop:
         self.registry = registry
         self.guard = guard if guard is not None else Guard(max_steps=max_steps)
         self.confirm: ConfirmCallback = confirm if confirm is not None else _reject_all
+        self.on_notice = on_notice
         self.on_step = on_step
         self.tracer = tracer
         self.system_prompt = system_prompt
@@ -384,7 +394,9 @@ class AgentLoop:
                 result=UNKNOWN_TOOL_TEXT.format(name=name, available=available),
             )
 
-        # 第 4 步：L3 不可逆操作必须经用户确认；确认回调默认拒绝、抛异常也按拒绝
+        # 第 4 步：L2 执行前告知（不拦截）；L3 不可逆操作必须经用户确认
+        if tool.permission == "L2":
+            self._notify(name, args)
         if tool.requires_confirmation and not self._ask_confirm(name, args):
             return Step(
                 idx=idx,
@@ -409,9 +421,20 @@ class AgentLoop:
             elapsed=tr.elapsed,
             signature=signature,
             result=tr.to_message(self.message_limit),
+            artifacts=list(tr.artifacts),
         )
 
     # ------------------------------------------------------------ 回调 / 落盘
+
+    def _notify(self, tool_name: str, args: dict[str, Any]) -> None:
+        """L2 执行前告知：有回调就调，没有就记日志；回调异常不影响执行。"""
+        if self.on_notice is None:
+            logger.info(f"[loop] L2 操作告知：{tool_name} {args}")
+            return
+        try:
+            self.on_notice(tool_name, dict(args))
+        except Exception:
+            logger.exception(f"[loop] on_notice 回调异常（已忽略，继续执行）：{tool_name}")
 
     def _ask_confirm(self, tool_name: str, args: dict[str, Any]) -> bool:
         """问用户；回调抛异常 / 返回非布尔 → 一律按拒绝（fail-safe）。"""

@@ -46,12 +46,13 @@ agent-assistant/
 ├── prompt.txt              薇尔莉特人设（原样搬过来）
 ├── requirements.txt
 ├── crawler.py              天气 / B站热榜 / 汇率金价（原样，只改了缓存放哪）
-├── voice_input.py          Vosk 语音识别（原样）
+├── voice_input.py          Vosk 伪流式：惰性加载 + PartialResult + 800ms 静音端点
 │
 ├── core/
 │   ├── logging_setup.py    loguru 封装 + 标准库兜底        ← 新增
 │   ├── llm_api.py          第 0 周保底版模型调用            ← 第 2 周被 llm/client.py 取代
-│   └── tts.py              GPT-SoVITS + m2m100 中日翻译    ← 原样，只修了输出目录解析
+│   ├── tts.py              GPT-SoVITS + m2m100 中日翻译    ← 原样，只修了输出目录解析
+│   └── tts_summary.py      摘要播报：去 markdown → 取前两句 → ≤80 字  ← 新增（M4-3）
 │
 ├── ui/
 │   ├── mascot_window.py    桌面立绘：拖拽 / 状态切换 / 天气联动
@@ -90,18 +91,20 @@ python main.py
 D:\agent-assistant\.venv\Scripts\python.exe main.py
 ```
 
-三条自检，从轻到重，都不需要人盯着屏幕：
+四条自检，从轻到重，都不需要人盯着屏幕：
 
 ```powershell
-python -m core.llm_api     # 只测模型链路，约 5–10 秒
-python smoke_ui.py         # 离屏建窗口，验证 PyQt + 立绘 + Vosk 都能加载
-python main.py             # 真正启动桌面宠物
+python -m pytest tests\test_m4_e2e.py -q   # 30 秒演示链路离线 E2E（零网络；需 python-docx）
+python smoke_ui.py                        # 离屏建窗口，验证 PyQt + 立绘 + Vosk 都能加载
+python -m core.llm_api                    # 只测模型链路，约 5–10 秒
+python main.py                            # 真正启动桌面宠物
 ```
 
 实测记录：
 
 | 命令 | 结果 |
 |---|---|
+| `python -m pytest tests\test_m4_e2e.py -q` | 未装 `python-docx` 时 2 skipped；装好后 2 passed（文档链路离线 E2E） |
 | `python -m core.llm_api` | `[LLM] ok 8.72s model=doubao-seed-2-0-lite-260428 tokens=521` → `探针通过` |
 | `python smoke_ui.py` | `WINDOW OK idle_null=False …` → `CLOSED OK`，exit=0 |
 | `python main.py` | 需在真实桌面上人工确认（置顶、透明、拖拽、录一句语音） |
@@ -145,7 +148,7 @@ uv pip install --python ".venv\Scripts\python.exe" -r requirements.txt `
 - [ ] 窗口能起来，立绘透明、置顶、能拖、拖动时聊天框跟着走
 - [ ] 单击立绘能弹出菜单，能隐藏/显示聊天记录
 - [ ] 输入一句话，能收到回复（`ENABLE_TTS=false` 时直接显示文字）
-- [ ] 按住空格能录音，松开能识别成文字并发送（失败会提示"未检测到语音"）
+- [ ] 按住空格能录音，松开能识别成文字并发送（失败会提示"未检测到语音"）；说话中按 ESC 取消本次语音输入
 - [ ] `再见` 切睡觉立绘并暂停，`退出` 关窗
 - [ ] `data/logs/app_*.log` 里能看到 `[LLM] ok 1.2s model=... tokens=...`
 - [ ] 断网/写错 key 时界面不崩，回复区显示 `【异常】API调用失败:...`

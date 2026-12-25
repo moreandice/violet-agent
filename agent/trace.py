@@ -12,6 +12,9 @@
   ``sort_keys=True`` + 压缩分隔符，所以 ``{"a":1,"b":2}`` 和 ``{"b":2,"a":1}`` 是同一个签名。
 - ``status`` 是固定集合，写错立即 ``ValueError``：状态是统计指标（成功率 / 拦截率 / 拒绝率）
   的口径，不能靠写字符串的人自觉。
+- ``artifacts`` 是工具写出的产物文件绝对路径（只有 write_file / document_writer 这类写工具会填）：
+  ``ToolResult.artifacts`` → ``Step.artifacts`` → ``to_dict()`` → UI 侧栏产物卡片 / trace JSONL 一路带下去。
+  旧 trace 记录里没有这个键，读的时候用 ``.get("artifacts") or []`` 兼容。
 - JSONL 用二进制追加并显式 ``encode("utf-8")``：Windows 不会把 ``\n`` 变成 ``\r\n``，
   ``json.dumps`` 会把消息里的换行转义掉，保证「一条记录 = 一行」。
 """
@@ -73,6 +76,7 @@ class Step:
     elapsed: float = 0.0
     signature: str = ""
     result: str = ""
+    artifacts: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.status not in STEP_STATUSES:
@@ -83,6 +87,8 @@ class Step:
             self.args = {}
         if not self.signature:
             self.signature = make_signature(self.tool, self.args)
+        # 产物路径统一成 str 列表（None / 空都归一成 []），下游 UI / JSONL 不用再做空值判断
+        self.artifacts = [str(p) for p in (self.artifacts or []) if str(p)]
 
     def to_dict(self) -> dict[str, Any]:
         """转成可 JSON 序列化的字典（键顺序即肉眼阅读顺序）。"""
@@ -96,6 +102,7 @@ class Step:
             "elapsed": round(float(self.elapsed), 3),
             "signature": self.signature,
             "result": self.result,
+            "artifacts": list(self.artifacts),
         }
 
 

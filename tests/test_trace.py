@@ -68,10 +68,25 @@ def test_step_to_dict_has_all_contract_fields():
         "elapsed",
         "signature",
         "result",
+        "artifacts",
     ]
     assert data["elapsed"] == 0.123
     assert data["signature"].startswith("write_file|")
     json.dumps(data, ensure_ascii=False)  # 必须能直接序列化
+
+
+def test_step_artifacts_default_empty_normalize_and_round_trip():
+    assert Step(idx=0, tool="t").artifacts == []
+    assert Step(idx=0, tool="t", artifacts=None).artifacts == []  # type: ignore[arg-type]
+
+    step = Step(idx=0, tool="write_file", artifacts=["D:/out/a.txt", "D:/out/b.md"])
+    data = step.to_dict()
+    assert data["artifacts"] == ["D:/out/a.txt", "D:/out/b.md"]
+    assert data["artifacts"] is not step.artifacts  # 拷贝：改 dict 不会污染 Step
+
+    # 旧 trace 记录里没有 artifacts 键：按字段重建 Step 时给默认空列表
+    old_record = {k: v for k, v in data.items() if k != "artifacts"}
+    assert Step(**old_record).artifacts == []
 
 
 def test_agent_result_to_dict_serializes_trace():

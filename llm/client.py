@@ -109,6 +109,29 @@ def _snippet(resp: Any) -> str:
     return text or "（空响应体）"
 
 
+def _normalize_content(raw: Any) -> str:
+    """把 ``message.content`` 归一成字符串。
+
+    - ``None`` → ""（模型只调工具不答话时很常见）；
+    - 字符串 → 原样；
+    - 分段数组（多模态 / 个别网关会把回答回成 ``[{"type": "text", "text": "..."}]``）→ 把 text 拼起来，
+      而不是 ``str(list)`` 把 Python 的括号引号原样甩给界面。
+    """
+    if raw is None:
+        return ""
+    if isinstance(raw, str):
+        return raw
+    if isinstance(raw, (list, tuple)):
+        parts: list[str] = []
+        for item in raw:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, Mapping) and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+        return "".join(parts)
+    return str(raw)
+
+
 def _normalize_usage(raw: Any) -> dict[str, int]:
     """把 usage 归一成三个整数键；网关缺字段补 0，缺 total 就用 prompt+completion 算。"""
     keys = ("prompt_tokens", "completion_tokens", "total_tokens")
@@ -321,8 +344,7 @@ class LLMClient:
         if not isinstance(message, Mapping):
             raise LLMResponseError(f"choices[0].message 缺失或不是对象：{self._dump(data)}")
 
-        content = message.get("content")
-        content = "" if content is None else (content if isinstance(content, str) else str(content))
+        content = _normalize_content(message.get("content"))
 
         result: dict[str, Any] = {
             "content": content,
@@ -391,7 +413,7 @@ def probe(client: LLMClient | None = None) -> bool:
     """第 2 周验收入口：不碰 UI，两条消息验证 key / 模型 / 网络 / tool_calls 四件事。
 
     1) 纯文本：能拿到 content / finish_reason / usage；
-    2) 带 tools（真实的 7 个内置工具）问「襄阳天气」：模型应当吐 ``get_weather`` 的 tool_calls
+    2) 带 tools（真实的 12 个内置工具）问「襄阳天气」：模型应当吐 ``get_weather`` 的 tool_calls
        ——**只验证模型会不会要工具，不真的执行工具**。
 
     用法：``.\\.venv\\Scripts\\python.exe -m llm.client``（退出码 0 = 两项都通）

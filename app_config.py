@@ -29,8 +29,10 @@ TTS_OUTPUT_DIR = ROOT / "tts_output"
 VOSK_MODEL_DIR = ROOT / "vosk-model" / "vosk-model-small-cn-0.22"
 # 文件工具的沙箱根目录：Agent 只能读写这里（tools/impl/files.py 的边界）
 WORKSPACE_DIR = ROOT / "workspace"
+# 截图目录（M4）：全局热键截出来的 PNG 落在这里，describe_image 只认这里 + 工作区
+SCREENSHOT_DIR = DATA_DIR / "screenshots"
 
-for _directory in (DATA_DIR, LOG_DIR, CACHE_DIR, TTS_OUTPUT_DIR, WORKSPACE_DIR):
+for _directory in (DATA_DIR, LOG_DIR, CACHE_DIR, TTS_OUTPUT_DIR, WORKSPACE_DIR, SCREENSHOT_DIR):
     _directory.mkdir(parents=True, exist_ok=True)
 
 # ------------------------------------------------------------ 环境变量
@@ -90,3 +92,25 @@ LLM_MODEL_NAME = _text("LLM_MODEL_NAME")
 LLM_TEMPERATURE = _number("TEMPERATURE", 0.3)
 LLM_MAX_TOKENS = _integer("MAX_TOKENS", 1500)
 LLM_TIMEOUT_SECONDS = _number("LLM_TIMEOUT", 60.0)
+
+# ===== 多模态（M4）：截图 + 视觉模型 =====
+# VISION_MODEL_NAME 留空 = 没配视觉模型：describe_image 工具会回一句「怎么配」，其余功能照常。
+# key / url 不填就沿用上面的 LLM_*（同一个网关同时托管文本模型和 VL 模型时只填模型名即可）。
+VISION_MODEL_NAME = _text("VISION_MODEL_NAME")
+VISION_API_KEY = _text("VISION_API_KEY") or LLM_API_KEY
+VISION_API_URL = _text("VISION_API_URL") or LLM_API_URL
+VISION_TIMEOUT_SECONDS = _number("VISION_TIMEOUT", 60.0)
+# 截图/图片送模型前缩到多宽（控制 base64 体积与视觉 token；0 = 不缩放）
+SCREENSHOT_MAX_WIDTH = _integer("SCREENSHOT_MAX_WIDTH", 1280)
+# 截图目录里最多保留多少张（超出的按修改时间从旧到新删）
+SCREENSHOT_KEEP = _integer("SCREENSHOT_KEEP", 30)
+# 全局截图热键：修饰键 ctrl / alt / shift / win + 一个键（字母、数字、F1-F24）
+SCREENSHOT_HOTKEY = _text("SCREENSHOT_HOTKEY", "ctrl+alt+s") or "ctrl+alt+s"
+
+# ===== 语音输入（M4-3）：Vosk 伪流式 + 能量静音端点 =====
+# 说完后连续静音多少毫秒自动断句（能量检测，不是 VAD；太小会被句中停顿打断）
+VOICE_SILENCE_MS = _integer("VOICE_SILENCE_MS", 800)
+# 单次收音最长多少秒（按住不放的兜底，到点强制出终稿）
+VOICE_MAX_SECONDS = _integer("VOICE_MAX_SECONDS", 30)
+# int16 单声道 PCM 的均方根音量阈值（0~32768）：低于它算静音。环境吵就调高，说话轻就调低
+VOICE_ENERGY_THRESHOLD = _integer("VOICE_ENERGY_THRESHOLD", 400)

@@ -1,4 +1,4 @@
-"""工具层手动联调脚本：打印 7 个工具的 schema，并试调 正常 / 缺参 / 类型错 三类输入。
+r"""工具层手动联调脚本：打印 12 个工具的 schema，并试调 正常 / 缺参 / 类型错 三类输入。
 
 用法（项目根目录下）：
     .\.venv\Scripts\python.exe -X utf8 tools\demo.py
@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import shutil
@@ -77,7 +78,22 @@ def main(argv: list[str] | None = None) -> int:
     options = parser.parse_args(argv)
 
     from tools.impl import build_registry
+    from tools.impl.clipboard import ClipboardReaderTool, ClipboardWriterTool
+    from tools.impl.documents import DocumentWriterTool
     from tools.impl.files import ListDirTool, ReadFileTool, SearchFilesTool, WriteFileTool
+    from tools.impl.ocr import OcrImageTool
+
+    class _MemoryClipboard:
+        """demo 用内存剪贴板：不碰真实系统剪贴板，方便重复运行。"""
+
+        def __init__(self, text: str = "") -> None:
+            self.text = text
+
+        def read_text(self) -> str:
+            return self.text
+
+        def write_text(self, text: str) -> None:
+            self.text = text
 
     registry = build_registry()
     checks = 0
@@ -106,12 +122,12 @@ def main(argv: list[str] | None = None) -> int:
             print("    │ " + line)
 
     # ------------------------------------------------------------------ [1]
-    banner(" [1] 注册表：7 个内置工具（名字 / 权限 / 超时 / 是否需要用户确认 / 参数）")
-    print(f"  {'#':<4}{'名称':<15}{'权限':<6}{'超时':<8}{'需确认':<7}参数（* = 必填）")
+    banner(" [1] 注册表：12 个内置工具（名字 / 权限 / 超时 / 是否需要用户确认 / 参数）")
+    print(f"  {'#':<4}{'名称':<19}{'权限':<6}{'超时':<8}{'需确认':<7}参数（* = 必填）")
     for index, tool in enumerate(registry, 1):
         confirm = "是" if tool.requires_confirmation else "否"
         print(
-            f"  {index:<4}{tool.name:<16}{tool.permission:<7}{tool.timeout:>5.1f}s   "
+            f"  {index:<4}{tool.name:<19}{tool.permission:<7}{tool.timeout:>5.1f}s   "
             f"{confirm:<6}{_fields(tool)}"
         )
     print("  注：requires_confirmation 由 permission == 'L3' 自动推导，工具本身不写这个字段。")
@@ -161,6 +177,91 @@ def main(argv: list[str] | None = None) -> int:
             search_files.safe_run({"keyword": "查无此词"}),
             True,
         )
+        document_writer = DocumentWriterTool(base)
+        todo_res = document_writer.safe_run(
+            {
+                "template": "todo_list",
+                "path": "docs/待办清单-2026-12-24.xlsx",
+                "title": "第 52 周待办清单",
+                "items": [
+                    {"task": "补齐周报模板单测", "owner": "我", "due": "周五", "priority": "高"},
+                    {"task": "整理评测报告", "owner": "我", "due": "周日", "priority": "中", "done": True},
+                ],
+            }
+        )
+        trial(
+            'document_writer(template="todo_list", path="docs/待办清单-2026-12-24.xlsx", items=[…])',
+            todo_res,
+            True,
+            "L3 写文件；artifacts=" + str(todo_res.artifacts),
+        )
+        if importlib.util.find_spec("docx") is None:
+            print()
+            print(">>> weekly_report 试调跳过：还没装 python-docx（装好后重跑 demo 会多测一条 docx）")
+        else:
+            report_res = document_writer.safe_run(
+                {
+                    "template": "weekly_report",
+                    "path": "docs/周报-2026-12-24.docx",
+                    "title": "第 52 周工作周报",
+                    "sections": [
+                        {"heading": "本周完成", "bullets": ["工具层扩到 12 个", "45 条评测全部通过"]},
+                        {"heading": "下周计划", "bullets": ["剪贴板工具", "产物卡片"]},
+                    ],
+                }
+            )
+            trial(
+                'document_writer(template="weekly_report", path="docs/周报-2026-12-24.docx", sections=[…])',
+                report_res,
+                True,
+                "artifacts=" + str(report_res.artifacts),
+            )
+
+        clipboard = _MemoryClipboard("演示：原来的剪贴板文本")
+        trial(
+            "clipboard_reader()   ← 注入内存后端，不读真实剪贴板",
+            ClipboardReaderTool(clipboard).safe_run({}),
+            True,
+            "L1 只读，直接执行",
+        )
+        trial(
+            'clipboard_writer(text="整理后的结果")',
+            ClipboardWriterTool(clipboard).safe_run({"text": "整理后的结果"}),
+            True,
+            "L2 可撤销写：不弹确认框，但 Agent 循环会在执行前发 on_notice 告知",
+        )
+        trial(
+            "clipboard_reader()   ← 确认写入后能读回",
+            ClipboardReaderTool(clipboard).safe_run({}),
+            True,
+        )
+
+        # OCR 兜底（M4-2）：引擎一律注入假替身，不加载真模型、不依赖有没有装 rapidocr
+        ocr_shot = base / "docs" / "demo_shot.png"
+        ocr_shot.parent.mkdir(parents=True, exist_ok=True)
+        ocr_shot.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 64)
+
+        def _fake_ocr_engine(image_path: str):
+            """仿 rapidocr_onnxruntime：返回 (result, elapse)，result 每项 [box, text, score]。"""
+            return (
+                [
+                    [[[0, 0], [120, 0], [120, 14], [0, 14]], "Traceback (most recent call last):", 0.99],
+                    [[[0, 16], [360, 16], [360, 30], [0, 30]], "ModuleNotFoundError: No module named 'requests'", 0.97],
+                ],
+                0.05,
+            )
+
+        installed = importlib.util.find_spec("rapidocr_onnxruntime") is not None
+        print()
+        print(f"  ℹ rapidocr_onnxruntime 已安装：{'是' if installed else '否（ocr_image 会回安装命令，其余工具不受影响）'}")
+        trial(
+            'ocr_image(path="docs/demo_shot.png")   ← 注入假引擎，不加载真模型',
+            OcrImageTool(screenshot_dir=base, workspace_dir=base, engine=_fake_ocr_engine).safe_run(
+                {"path": "docs/demo_shot.png"}
+            ),
+            True,
+            "L1 只读；兜底工具：默认先用 describe_image，小字/长日志才用它；artifacts=图片本身",
+        )
 
         # -------------------------------------------------------------- [4]
         banner(" [4] 缺参 / 类型错 / 越界：一律 ok=False + 说明怎么办，绝不抛异常")
@@ -190,6 +291,37 @@ def main(argv: list[str] | None = None) -> int:
             "resolve() 之后看最终落点，不在沙箱根里就拒绝",
         )
         trial("绝对路径：list_dir({'path': 'D:/Windows'})", list_dir.safe_run({"path": "D:/Windows"}), False)
+        trial(
+            "缺参：ocr_image({})",
+            OcrImageTool(screenshot_dir=base, workspace_dir=base, engine=_fake_ocr_engine).safe_run({}),
+            False,
+            "同样在 pydantic 参数校验阶段被拦下",
+        )
+        trial(
+            "路径穿越：ocr_image({'path': '../evil.png'})",
+            OcrImageTool(screenshot_dir=base, workspace_dir=base, engine=_fake_ocr_engine).safe_run(
+                {"path": "../evil.png"}
+            ),
+            False,
+            "和 describe_image 共用同一套白名单：截图目录 + 工作区，越界拒绝",
+        )
+        trial(
+            "空白文本：clipboard_writer({'text': '   \\n'})",
+            ClipboardWriterTool(clipboard).safe_run({"text": "   \n"}),
+            False,
+        )
+        trial(
+            "模板与后缀不匹配：document_writer({'template': 'weekly_report', 'path': 'docs/周报.xlsx', ...})",
+            document_writer.safe_run(
+                {
+                    "template": "weekly_report",
+                    "path": "docs/周报.xlsx",
+                    "sections": [{"heading": "本周完成", "bullets": ["…"]}],
+                }
+            ),
+            False,
+            "后缀必须跟模板一致：weekly_report → .docx，todo_list → .xlsx",
+        )
         checks += 1
         escaped = (sandbox / "evil.txt").exists()
         if not escaped:
@@ -212,8 +344,15 @@ def main(argv: list[str] | None = None) -> int:
         print("  write_file 的 L3 / requires_confirmation 不对  ✗")
     others = [t.name for t in registry if t.requires_confirmation and t.name != "write_file"]
     print(f"  其余需要确认的工具：{others or '无'}")
+    clip_tool = registry.get("clipboard_writer")
+    checks += 1
+    if clip_tool.permission == "L2" and clip_tool.requires_confirmation is False:
+        print("  clipboard_writer.permission = 'L2' → requires_confirmation = False（执行前只告知）  ✓")
+    else:
+        failures += 1
+        print("  clipboard_writer 的 L2 / requires_confirmation 不对  ✗")
     print("  → 声明在工具里、拦截在循环层：Agent 执行前查 requires_confirmation，为 True 就弹确认框，")
-    print("    用户拒绝则回填「[已取消] 用户拒绝了此操作，不要重试」。demo 阶段还没有循环，所以这里只验证标记。")
+    print("    用户拒绝则回填「[已取消] 用户拒绝了此操作，不要重试」；L2 则走 on_notice 告知后执行。")
     real_list_dir = registry.get("list_dir")
     print()
     print(f"  默认工作区根（app_config.WORKSPACE_DIR）：{real_list_dir.root}")
