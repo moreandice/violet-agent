@@ -22,7 +22,7 @@ from agent.loop import (
     REJECTED_TEXT,
     AgentLoop,
 )
-from agent.trace import JsonlTrace, Step
+from agent.trace import AgentResult, JsonlTrace, Step
 from memory.long_term import LongTermMemory
 from memory.reflection import SYSTEM_PROMPT, FailureReflector, ReflectionStore
 from eval.mock_llm import ScriptedLLM, reply, reply_text, reply_tool, tool_call
