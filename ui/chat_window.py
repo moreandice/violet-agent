@@ -51,6 +51,7 @@ from voice_input import cancel_listening, start_listening, stop_listening
 TYPEWRITER_INTERVAL_MS = 50  # 每 50ms 打一个字
 SCREENSHOT_DELAY_MS = 200  # 先藏窗口，等桌面合成器重绘完再抓屏（太短可能把助手自己截进去）
 IDLE_INPUT_PLACEHOLDER = "输入对话，空格语音 | /ja日语 /zh汉语 | 截图 Ctrl+Alt+S / Ctrl+V贴图"
+SCREENSHOT_READY_PLACEHOLDER = "截图已就绪：输入问题后回车（空着直接回车用默认问题）"
 
 # Step 状态 → (图标, 中文标签, 颜色)；status 原文也一并显示，方便验收与排查
 _STEP_DISPLAY = {
@@ -427,8 +428,10 @@ class ChatWindow(QMainWindow):
         if self._worker is not None and self._worker.isRunning():
             self.reply_display.setPlainText("截图前请先等当前任务完成。")
             self._log_history("【截图】当前 Agent 任务还在执行，本次不截屏。\n")
+            logger.info("[chat] 截图热键触发，但当前任务还在执行：本次不截屏")
             return
 
+        logger.info("[chat] 截图热键触发：先隐藏窗口，稍后抓主屏")
         self._screenshot_in_progress = True
         history_was_visible = self.history_win.isVisible()
         mascot_was_visible = self.mascot_win.isVisible()
@@ -470,14 +473,16 @@ class ChatWindow(QMainWindow):
 
         if saved_path is not None:
             self._pending_screenshot = str(saved_path)
+            logger.info(f"[chat] 截图已保存并挂为待发截图：{saved_path}")
             self.input_box.setEnabled(True)
-            self.input_box.setPlaceholderText("截图已就绪：输入问题后回车（空着直接回车用默认问题）")
+            self.input_box.setPlaceholderText(SCREENSHOT_READY_PLACEHOLDER)
             self.input_box.setFocus()
             self._log_history(
                 f"【截图】已保存：{saved_path.name}，等待发送；输入问题后回车即可（直接回车用默认问题）。\n"
             )
             return
 
+        logger.warning(f"[chat] 截图失败：{error_message}")
         self._log_history(f"【截图失败】{error_message}\n")
         self.reply_display.setPlainText(f"截图失败：{error_message}")
         if self._pending_screenshot is None:
@@ -515,13 +520,15 @@ class ChatWindow(QMainWindow):
             saved_path = save_screenshot(image)
             cleanup_screenshots()
         except (ScreenshotError, OSError) as err:
+            logger.warning(f"[chat] 剪贴板贴图失败：{err}")
             self._log_history(f"【截图失败】{err}\n")
             self.reply_display.setPlainText(f"贴图失败：{err}")
             return True
 
         self._pending_screenshot = str(saved_path)
+        logger.info(f"[chat] 剪贴板图片已存为待发截图：{saved_path}")
         self.input_box.setEnabled(True)
-        self.input_box.setPlaceholderText("截图已就绪：输入问题后回车（空着直接回车用默认问题）")
+        self.input_box.setPlaceholderText(SCREENSHOT_READY_PLACEHOLDER)
         self.input_box.setFocus()
         self._log_history(
             f"【截图】已从剪贴板读取图片：{saved_path.name}，等待发送；输入问题后回车即可（直接回车用默认问题）。\n"
@@ -707,7 +714,13 @@ class ChatWindow(QMainWindow):
 
     def _restore_input(self) -> None:
         self.input_box.setEnabled(True)
-        self.input_box.setPlaceholderText(IDLE_INPUT_PLACEHOLDER)
+        # 用户可能在回复期间又截了图：有待发截图时占位符要保留「截图已就绪」，别被待机文案盖掉
+        placeholder = (
+            SCREENSHOT_READY_PLACEHOLDER
+            if self._pending_screenshot is not None
+            else IDLE_INPUT_PLACEHOLDER
+        )
+        self.input_box.setPlaceholderText(placeholder)
         self.setFocus()
 
     def closeEvent(self, event) -> None:
