@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 
 import pytest
@@ -119,6 +120,7 @@ def tts_mod(monkeypatch, tmp_path):
     monkeypatch.setattr(tts, "CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.setattr(tts, "PERMANENT_DIR", str(tmp_path / "permanent"))
     monkeypatch.setattr(tts, "_WARMED", False)
+    monkeypatch.setattr(tts, "_IS_PLAYING", False)   # 播报锁：别让上一条测试的残留影响这一条
     return tts
 
 
@@ -134,35 +136,27 @@ def _fake_synth(tmp_path, calls):
     return fake
 
 
-def test_warm_up_generates_fixed_greeting_zh_and_ja_permanently(tts_mod, tmp_path, monkeypatch):
-    """就绪后预热的第一句固定为「客人您好，有什么可以帮助您？」：中/日两版都真合成并永久落盘。"""
+def test_warm_up_generates_fixed_greeting_zh_permanently(tts_mod, tmp_path, monkeypatch):
+    """就绪后预热的第一句固定为「客人您好，有什么可以帮助您？」：只合成中文一版并永久落盘。"""
     calls = []
     monkeypatch.setattr(tts_mod, "synthesize", _fake_synth(tmp_path, calls))
 
     cost = tts_mod.warm_up()
     assert isinstance(cost, float) and cost >= 0.0
     assert calls == [
-        ("客人您好，有什么可以帮助您？", "zh", False),          # 必须绕过缓存，否则垫不掉 GPU 首句
-        ("お客様、こんにちは。どのようなご用件でしょうか？", "ja", False),
+        ("客人您好，有什么可以帮助您？", "zh", False),   # 必须绕过缓存，否则垫不掉 GPU 首句
     ]
     zh = tmp_path / "permanent" / "greeting_zh.wav"
-    ja = tmp_path / "permanent" / "greeting_ja.wav"
     assert zh.is_file() and zh.read_bytes().startswith(b"RIFF")
-    assert ja.is_file() and ja.read_bytes().startswith(b"RIFF")
+    assert not (tmp_path / "permanent" / "greeting_ja.wav").exists()   # 日文版已删：不再预合成
     assert tts_mod.warm_up() is None   # 只预热一次
-    assert len(calls) == 2
+    assert len(calls) == 1
 
 
-def test_warm_up_reuses_saved_ja_greeting_on_next_boot(tts_mod, tmp_path, monkeypatch):
-    """日文问候存过就复用（省一次 ~3.5s 合成）；中文版每次都真合成一遍来垫 GPU 首句开销。"""
-    ja = tmp_path / "permanent" / "greeting_ja.wav"
-    ja.write_bytes(b"RIFF-saved-ja")
-    calls = []
-    monkeypatch.setattr(tts_mod, "synthesize", _fake_synth(tmp_path, calls))
-
-    assert tts_mod.warm_up() is not None
-    assert calls == [("客人您好，有什么可以帮助您？", "zh", False)]
-    assert ja.read_bytes() == b"RIFF-saved-ja"   # 存档原样保留
+def test_greeting_is_chinese_only(tts_mod):
+    """开机默认朗读语言就是 zh（/ja 只在当次会话生效），所以问候语只有中文一版。"""
+    assert tts_mod.GREETING_TEXTS == {"zh": "客人您好，有什么可以帮助您？"}
+    assert tts_mod.ensure_greeting_audio("ja") is None
 
 
 def test_ensure_greeting_audio_skips_synthesis_when_already_saved(tts_mod, tmp_path, monkeypatch):
@@ -188,14 +182,12 @@ def test_clear_history_audio_keeps_permanent_greeting_and_cache(tts_mod, tmp_pat
     """开机清理只删根目录下的临时 wav：permanent/（固定问候）和 cache/ 都不动。"""
     (tmp_path / "tmp_x.wav").write_bytes(b"x")
     (tmp_path / "permanent" / "greeting_zh.wav").write_bytes(b"keep")
-    (tmp_path / "permanent" / "greeting_ja.wav").write_bytes(b"keep")
     (tmp_path / "cache" / "abc.wav").write_bytes(b"keep2")
 
     tts_mod.clear_history_audio()
 
     assert not (tmp_path / "tmp_x.wav").exists()
     assert (tmp_path / "permanent" / "greeting_zh.wav").read_bytes() == b"keep"
-    assert (tmp_path / "permanent" / "greeting_ja.wav").read_bytes() == b"keep"
     assert (tmp_path / "cache" / "abc.wav").read_bytes() == b"keep2"
 
 
@@ -236,3 +228,111 @@ def test_synthesize_does_not_wait_when_not_booting(tts_mod, monkeypatch):
     assert tts_mod.synthesize("测试一句。", "zh") is None
     assert calls["n"] == 1
     assert waited["called"] is False
+
+
+# ------------------------------------------------------------ announce_greeting（开盘播报）
+
+
+def _wait_idle(tts_mod, timeout: float = 3.0) -> None:
+    """等后台播报线程把 _IS_PLAYING 放掉（play_audio 被打桩成瞬间返回，通常几毫秒）。"""
+    t0 = time.monotonic()
+    while tts_mod._IS_PLAYING and time.monotonic() - t0 < timeout:
+        time.sleep(0.01)
+
+
+def test_announce_greeting_plays_saved_permanent_audio(tts_mod, tmp_path, monkeypatch):
+    """开机问候播的就是 permanent/greeting_zh.wav：存档在盘上 → 不再合成，直接播（0 延迟）。"""
+    zh = tmp_path / "permanent" / "greeting_zh.wav"
+    zh.write_bytes(b"RIFF-saved-zh")
+    played, done = [], threading.Event()
+
+    def fake_play(path):
+        played.append(path)
+        done.set()
+
+    monkeypatch.setattr(tts_mod, "play_audio", fake_play)
+    calls = []
+    monkeypatch.setattr(tts_mod, "synthesize", _fake_synth(tmp_path, calls))
+
+    assert tts_mod.announce_greeting("zh") is True
+    assert done.wait(3.0), "后台播报线程没有调 play_audio"
+    _wait_idle(tts_mod)
+    assert played == [str(zh)]
+    assert calls == []                      # 复用存档，没有重新合成
+    assert tts_mod._IS_PLAYING is False     # 播完把锁还回去，后续 speak() 才不会被当成「忙」
+
+
+def test_announce_greeting_synthesizes_once_when_no_saved_audio(tts_mod, tmp_path, monkeypatch):
+    """没存过音频（预热没跑到）→ 先补合成再播；合成失败就安静跳过，不抛异常。"""
+    played = []
+    monkeypatch.setattr(tts_mod, "play_audio", played.append)
+    calls = []
+    monkeypatch.setattr(tts_mod, "synthesize", _fake_synth(tmp_path, calls))
+
+    assert tts_mod.announce_greeting("zh") is True
+    _wait_idle(tts_mod)
+    assert calls == [("客人您好，有什么可以帮助您？", "zh", False)]
+    assert len(played) == 1 and played[0].endswith("greeting_zh.wav")
+
+    (tmp_path / "permanent" / "greeting_zh.wav").unlink()   # 假装预热时没合成出来
+    monkeypatch.setattr(tts_mod, "synthesize", lambda *a, **k: None)
+    assert tts_mod.announce_greeting("zh") is False     # 现场补合成也失败 → 安静跳过
+    assert tts_mod._IS_PLAYING is False
+
+
+def test_announce_greeting_skipped_while_speaking(tts_mod, tmp_path, monkeypatch):
+    """正在播报别的语音时不插队：直接返回 False（避免两段声音叠在一起）。"""
+    (tmp_path / "permanent" / "greeting_zh.wav").write_bytes(b"RIFF")
+    played = []
+    monkeypatch.setattr(tts_mod, "play_audio", played.append)
+    monkeypatch.setattr(tts_mod, "_IS_PLAYING", True)
+
+    assert tts_mod.announce_greeting("zh") is False
+    assert played == []
+
+
+def test_announce_greeting_unknown_lang_is_false(tts_mod, monkeypatch):
+    monkeypatch.setattr(tts_mod, "play_audio", lambda p: (_ for _ in ()).throw(AssertionError("不该播")))
+    assert tts_mod.announce_greeting("en") is False
+    assert tts_mod._IS_PLAYING is False
+
+
+# ------------------------------------------------------------ main 看门线程把两件事串起来
+
+
+def test_watch_tts_ready_announces_greeting_after_warm_up(monkeypatch):
+    """看门线程的顺序：就绪 → warm_up() 合成 → announce_greeting() 播报（不是只合成不播）。"""
+    import main
+    import core.tts as tts
+    import runtime
+
+    events = []
+    monkeypatch.setattr(tts_service, "wait_until_ready", lambda timeout, interval=0.5: True)
+    monkeypatch.setattr(tts_service, "elapsed_since_start", lambda: 3.2)
+    monkeypatch.setattr(tts, "warm_up", lambda: (events.append("warm_up"), 9.1)[1])
+    monkeypatch.setattr(
+        tts, "announce_greeting", lambda lang="zh": (events.append(("announce", lang)), True)[1]
+    )
+    monkeypatch.setattr(runtime, "tts_lang", "zh")
+
+    main._watch_tts_ready()
+
+    assert events == ["warm_up", ("announce", "zh")]
+
+
+def test_watch_tts_ready_skips_announcement_when_warm_up_fails(monkeypatch):
+    """预热失败（服务没起来 / 合成不出来）就别播了：安静跳过，只留日志。"""
+    import main
+    import core.tts as tts
+
+    events = []
+    monkeypatch.setattr(tts_service, "wait_until_ready", lambda timeout, interval=0.5: True)
+    monkeypatch.setattr(tts_service, "elapsed_since_start", lambda: 3.2)
+    monkeypatch.setattr(tts, "warm_up", lambda: None)
+    monkeypatch.setattr(
+        tts, "announce_greeting", lambda lang="zh": events.append(("announce", lang)) or True
+    )
+
+    main._watch_tts_ready()
+
+    assert events == []

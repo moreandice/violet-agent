@@ -106,7 +106,7 @@ python main.py                            # 真正启动桌面宠物
 | 命令 | 结果 |
 |---|---|
 | `python -m pytest tests\test_m4_e2e.py -q` | 2 passed（需 `python-docx`；已装 1.2.0，未装时这 2 条自动 skipped） |
-| `python -m pytest tests -q -rs` | 530 passed, 1 skipped（全量离线；skip 是 Windows 无符号链接权限的 1 条） |
+| `python -m pytest tests -q -rs` | 536 passed, 1 skipped（全量离线；skip 是 Windows 无符号链接权限的 1 条） |
 | `python -m core.llm_api` | `[LLM] ok 8.72s model=doubao-seed-2-0-lite-260428 tokens=521` → `探针通过` |
 | `python smoke_ui.py` | `WINDOW OK idle_null=False …` → `CLOSED OK`，exit=0 |
 | `python main.py` | 需在真实桌面上人工确认（置顶、透明、拖拽、录一句语音） |
@@ -123,17 +123,19 @@ python main.py                            # 真正启动桌面宠物
 | t≈0s | 读配置 → 立刻后台 `Popen` 拉起 GPT-SoVITS（不等它） |
 | t≈2s | 窗口可输入；`core.tts` 不再在 import 时加载 m2m100（改成第一次翻译时才加载） |
 | t≈33s | 看门线程探测到 9880 端口有 HTTP 响应（含 404）→ 日志「语音服务已就绪」 |
-| t≈33–45s | 后台预热固定问候语「客人您好，有什么可以帮助您？」（中/日两版），垫掉首调用开销 → 日志「预热完成…可以开始演示了」 |
+| t≈33–45s | 后台预热固定问候语「客人您好，有什么可以帮助您？」（中文一版），垫掉首调用开销 → 日志「预热完成…可以开始演示了」；随后**自动播报**这句问候（音频在盘上，0 延迟） |
 | 之后 | 文字先上屏再播报，每句 3–4 秒；启动窗口内的第一句会等就绪后自动重试一次 |
 
 演示前若已手动开过 `api_v2.bat`，`main.py` 探测到已就绪会直接复用，不会拉起第二个、也不报错。
 冷启动预算可在 `config.env` 里加 `TTS_READY_TIMEOUT=120` 覆盖（不写走默认）。
 
 **固定问候语音（预热第一句）**：文字固定为「客人您好，有什么可以帮助您？」（`core/tts.py` 的
-`GREETING_TEXT_ZH`），日文版 `GREETING_TEXT_JA`。合成完永久存在 `tts_output/permanent/greeting_zh.wav`
-/ `greeting_ja.wav`：`clear_history_audio()` 只清根目录下的临时 wav，**不清 permanent/**。
-中文版每次开机都真合成一遍（要的就是垫 GPU 首句开销，顺带刷新存档）；日文版存过就复用，
-不再花 ~3.5s。以后想「开机自动打招呼」，直接 `play_audio(greeting_audio_path(runtime.tts_lang))`。
+`GREETING_TEXT_ZH`，**只有中文一版**——每次启动 `runtime.tts_lang` 都是 `zh`，`/ja` 只在当次会话内
+切换、不落盘，开机永远播不到日语）。合成完永久存在 `tts_output/permanent/greeting_zh.wav`：
+`clear_history_audio()` 只清根目录下的临时 wav，**不清 permanent/**。每次开机都真合成一遍
+（要的就是垫 GPU 首句开销，顺带刷新存档）。**合成完就播**：看门线程在 `warm_up()` 之后调
+`announce_greeting(runtime.tts_lang)` 把 `permanent/greeting_zh.wav` 播出来（0 延迟）。它与 `speak()`
+共用播报锁——问候正在播的 ~4 秒里若抢先提问，那条回复的语音会被跳过（文字照常上屏），不会两段声音叠在一起。
 
 ### 环境是怎么来的（换机复现时照这个走）
 

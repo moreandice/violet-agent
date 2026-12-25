@@ -6,7 +6,8 @@
    拉起来（冷启动 ~34s），两段等待只能串行；现在 import 完立刻拉起，两者并行。
 2. **冷启动不是失败**：服务没起来时 synthesize() 先等它就绪（预算 TTS_READY_TIMEOUT）
    再重试一次；就绪后 warm_up() 先合成固定问候语，垫掉"首句 ~15s"的固定开销，
-   并把中 / 日两版音频永久存到 tts_output/permanent/（每次开机第一句用它，不清除）。
+   并把音频永久存到 tts_output/permanent/（每次开机第一句用它，不清除）；
+   播报由 announce_greeting() 负责（main.py 的看门线程在 warm_up() 之后调用）。
 """
 
 import sys
@@ -173,18 +174,18 @@ def _translate_zh_to_ja(raw_text: str):
 CACHE_DIR = os.path.join(OUTPUT_DIR, "cache")
 os.makedirs(CACHE_DIR, exist_ok=True)
 
-# ===== 固定问候语：TTS 就绪后预热的第一句 =====
-# 中文 / 日文两版；合成完永久存放在 OUTPUT_DIR/permanent/（clear_history_audio 不清它）。
-# 每次开机第一句都用它 —— 存过就直接复用文件，不再重新合成。
+# ===== 固定问候语：TTS 就绪后预热的第一句（也就是开机自动播报的那句） =====
+# 只有中文一版：每次启动 runtime.tts_lang 都被重置成 "zh"（/ja 只在当次会话内生效、不落盘），
+# 开机播报永远用不到日语版，所以日文常量 / 预合成 / greeting_ja.wav 已删。
+# 合成完永久存放在 OUTPUT_DIR/permanent/（clear_history_audio 不清它）。
 GREETING_TEXT_ZH = "客人您好，有什么可以帮助您？"
-GREETING_TEXT_JA = "お客様、こんにちは。どのようなご用件でしょうか？"
-GREETING_TEXTS = {"zh": GREETING_TEXT_ZH, "ja": GREETING_TEXT_JA}
+GREETING_TEXTS = {"zh": GREETING_TEXT_ZH}
 PERMANENT_DIR = os.path.join(OUTPUT_DIR, "permanent")
 os.makedirs(PERMANENT_DIR, exist_ok=True)
 
 
 def greeting_audio_path(lang: str) -> str:
-    """固定问候音频的永久路径：tts_output/permanent/greeting_{zh|ja}.wav"""
+    """固定问候音频的永久路径：tts_output/permanent/greeting_{lang}.wav（目前只有 zh 一版）"""
     return os.path.join(PERMANENT_DIR, f"greeting_{lang}.wav")
 
 def _tts_cache_path(text: str, lang: str) -> str:
@@ -301,12 +302,11 @@ def ensure_greeting_audio(lang: str = "zh", force: bool = False) -> str | None:
 def warm_up() -> float | None:
     """服务就绪后先合成固定问候语，把"首句固定开销"从用户身上挪到启动阶段。
 
-    固定问候语「客人您好，有什么可以帮助您？」有中 / 日两个版本，音频永久存到
-    tts_output/permanent/（clear_history_audio 不清）：
-      - 中文版：每次开机都真合成一遍（force=True）—— 新起的 GPT-SoVITS 进程第一句
-        ~15s（cuDNN 自动调优 + 参考音频特征提取），必须真跑一次才垫得掉；顺带刷新存档
-      - 日文版：存过就直接复用（省 ~3.5s），第一次开机 / 文件被删时才合成
-    返回本次预热耗时（秒）；已预热过 / 失败 → None。
+    固定问候语只有中文一版「客人您好，有什么可以帮助您？」——每次启动 runtime.tts_lang 都是 zh
+    （/ja 只在当次会话内切、不落盘），开机永远不会播日语，所以不再预合成日文版。
+    每次开机都真合成一遍（force=True）：新起的 GPT-SoVITS 进程第一句 ~15s（cuDNN 自动调优
+    + 参考音频特征提取），必须真跑一次才垫得掉；顺带刷新 tts_output/permanent/ 里的存档
+    （clear_history_audio 不清它）。返回本次预热耗时（秒）；已预热过 / 失败 → None。
     """
     if _WARMED:
         return None
@@ -315,8 +315,6 @@ def warm_up() -> float | None:
     if ensure_greeting_audio("zh", force=True) is None:
         _log("[TTS] 预热失败：服务可能没起来（不影响文字回复，首句朗读会慢一点）")
         return None
-    if ensure_greeting_audio("ja") is None:
-        _log("[TTS] 日文问候音频生成失败（中文版已就绪，不影响使用）")
     return time.monotonic() - t0
 
 
@@ -402,6 +400,42 @@ def speak(text: str, lang: str = "zh", on_play=None, on_audio_finish=None):
 
     # 后台守护线程运行，不阻塞UI
     threading.Thread(target=_run_task, daemon=True).start()
+
+
+def announce_greeting(lang: str = "zh") -> bool:
+    """开机播报固定问候语：warm_up() 已把音频落盘，这里只负责「播」，0 延迟。
+
+    - 音频已经在 permanent/ 里 → ensure_greeting_audio() 直接返回路径，不再合成；
+      没存过（预热没跑到 / 语言不认识）→ 现场合成一次，失败就安静跳过
+    - 与 speak() 共用 _IS_PLAYING 锁：问候正在播的这几秒里用户若抢先提问，
+      那条回复的语音会被跳过（文字照常上屏），避免两段声音叠在一起
+    - play_audio() 是阻塞播放，所以放后台守护线程里跑，调用方立刻返回
+    返回 True = 已经开始播报；False = 没播（正忙 / 没有可用音频）。
+    """
+    global _IS_PLAYING
+    if _IS_PLAYING:
+        _log("[TTS] 正在播报，跳过开机问候")
+        return False
+    path = ensure_greeting_audio(lang)
+    if not path or not os.path.isfile(path):
+        _log(f"[TTS] 开机问候不可用（{lang}），跳过播报")
+        return False
+    # 在调用线程里先占锁再起线程：函数返回时锁已生效，不给 speak() 留竞态窗口
+    _IS_PLAYING = True
+
+    def _run():
+        global _IS_PLAYING
+        try:
+            play_audio(path)
+            _log(f"[TTS] 开机问候已播报（{lang}）：{os.path.basename(path)}")
+        except Exception as err:
+            _log(f"[TTS] 开机问候播放失败：{err}")
+        finally:
+            _IS_PLAYING = False
+
+    threading.Thread(target=_run, name="tts-greeting", daemon=True).start()
+    return True
+
 
 def clear_history_audio():
     if not os.path.isdir(OUTPUT_DIR):

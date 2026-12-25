@@ -4,7 +4,8 @@
     t=0.0s  拉起 GPT-SoVITS（冷启动 ~34s）
     t=0.0s  ~34s 之间：import core.tts（m2m100 ~19s）、建窗口，全部与它并行
     t≈34s  服务就绪 → 预热合成一句（~15s，垫掉"进程内首句"的固定开销）
-    t≈50s   语音完全可用：之后每句 ~3.5s，界面从 t≈1s 起就能打字提问
+    t≈50s  语音完全可用：就绪后顺手把「客人您好，有什么可以帮助您？」播出来（音频在盘上，0 延迟）；
+           之后每句 ~3.5s，界面从 t≈1s 起就能打字提问
 """
 
 from __future__ import annotations
@@ -49,7 +50,7 @@ def _start_tts_service() -> subprocess.Popen | None:
 
 
 def _watch_tts_ready() -> None:
-    """看门线程：等 GPT-SoVITS 就绪 → 写日志 → 做一次预热合成。
+    """看门线程：等 GPT-SoVITS 就绪 → 写日志 → 做一次预热合成 → 播报固定问候语。
 
     两段固定开销都在启动阶段垫掉：
       ① 冷启动（拉起 → 端口可应答）实测 ~34s：torch/uvicorn 起来 + 加载 4 个模型
@@ -70,13 +71,22 @@ def _watch_tts_ready() -> None:
     else:
         logger.info(f"[TTS] 语音服务已就绪，冷启动用时 {elapsed:.1f}s")
 
-    from core.tts import warm_up  # 到这里才 import core.tts（torch/transformers 首次导入）
+    from core.tts import announce_greeting, warm_up  # 到这里才 import core.tts（torch/transformers 首次导入）
 
     cost = warm_up()
-    if cost is not None:
-        logger.info(
-            f"[TTS] 预热完成：首句固定开销 {cost:.1f}s 已垫掉，之后每句约 3~4s —— 可以开始演示了"
-        )
+    if cost is None:
+        logger.warning("[TTS] 预热未完成：跳过开机问候播报（不影响文字回复）")
+        return
+    logger.info(
+        f"[TTS] 预热完成：首句固定开销 {cost:.1f}s 已垫掉，之后每句约 3~4s —— 可以开始演示了"
+    )
+
+    # 合成完就播：音频已经在 tts_output/permanent/ 里，这里只负责播 → 0 延迟。
+    # 语言读 runtime.tts_lang（每次启动都是 zh；/ja 只在当次会话内切换，不落盘）。
+    import runtime
+
+    if announce_greeting(runtime.tts_lang):
+        logger.info(f"[TTS] 开机问候已开始播报（{runtime.tts_lang}）")
 
 
 def main() -> int:
