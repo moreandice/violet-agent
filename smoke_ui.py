@@ -43,6 +43,26 @@ def main() -> int:
     print("placeholder:", chat.input_box.placeholderText())
     print("history_visible:", chat.history_win.isVisible())
 
+    # 开机问候 → 立绘（走 ChatWindow 的信号，验证 main 里挂上去的那条链）：
+    #   greeting_started → 主线程槽 switch_talk() → 贴 pix_talk；
+    #   greeting_finished → reset_idle() → 贴回 pix_idle；
+    #   而且「说话期间天气查回来了（reload_all_pixmap）」不能把立绘闪回待机。
+    from PyQt6.QtTest import QTest
+
+    def _shown() -> int:
+        return mascot.img_label.pixmap().cacheKey()      # 同一份图 copy 出来 cacheKey 不变
+
+    chat.greeting_started.emit()
+    QTest.qWait(50)
+    greet_talk_ok = _shown() == mascot.pix_talk.cacheKey()
+    mascot.reload_all_pixmap()                          # 模拟天气结果回来（真机在主线程槽 _apply_weather 里调）
+    QTest.qWait(50)
+    greet_hold_ok = _shown() == mascot.pix_talk.cacheKey()   # 说话中重载立绘 → 仍是「说话」
+    chat.greeting_finished.emit()
+    QTest.qWait(50)
+    greet_idle_ok = _shown() == mascot.pix_idle.cacheKey()
+    print("greeting_sprite:", "OK" if (greet_talk_ok and greet_hold_ok and greet_idle_ok) else "FAIL")
+
     # 侧栏渲染验收：五种 Step 状态都必须能显示（走 ChatWindow 的槽，验证路由）
     demo_steps = [
         {"idx": 0, "tool": "get_weather", "args": {"city": "襄阳"}, "status": "ok", "elapsed": 0.12, "result": "襄阳今天晴"},
@@ -228,40 +248,93 @@ def main() -> int:
         app_config.ENABLE_TTS, chat_mod.speak = original_tts, original_speak
     print("tts_fallback:", "OK" if fallback_ok else "FAIL")
 
-    # 摘要播报：长回答只把前两句送 TTS，回复区仍把全文打完
+    # 摘要播报 + 「音频能播了回复框才打字」：
+    #   ① 口播稿（summarize_for_tts）整句截断：≤2 句 / ≤100 字（约 15 秒语音）整篇照念；
+    #      超预算停在句子边界，绝不把一句话切成半句（旧版 80 字硬截断会把残句送去合成）
+    #   ② 回复区打字由 speak 的 on_play 触发（音频可播那一刻）；on_audio_finish 只兜底不重复打字
     captured: list[str] = []
     shown: list[str] = []
     app_config.ENABLE_TTS = True
     original_interval = chat_mod.TYPEWRITER_INTERVAL_MS
-    chat_mod.TYPEWRITER_INTERVAL_MS = 0  # 打字机不等待：250ms 内把全文打完，方便断言
+    chat_mod.TYPEWRITER_INTERVAL_MS = 0  # 打字机不等待：300ms 内把全文打完，方便断言
+    chat.play_started.connect(shown.append)
 
-    def _capture_speak(text, lang="zh", on_play=None, on_audio_finish=None):
+    def _auto_play_speak(text, lang="zh", on_play=None, on_audio_finish=None):
+        """替身：模拟「音频合成好了、马上开播」→ on_play；播完 → on_audio_finish。"""
         captured.append(text)
+        if on_play:
+            on_play()
         if on_audio_finish:
             on_audio_finish()
 
-    chat_mod.speak = _capture_speak
-    chat.play_started.connect(shown.append)
-    long_answer = (
+    short_answer = (
         "已根据截图生成排障记录《报错记录.docx》。"
         "文件在 workspace 目录里，点产物卡片即可打开。"
-        "第三句话不该被念出来。第四句话也不该被念出来。"
     )
+    long_answer = "".join(f"第{i}句用来把预算撑爆，让摘要必须在句子边界停下来。" for i in range(1, 9))
+    chat_mod.speak = _auto_play_speak
     try:
+        chat._on_reply(short_answer)
+        QTest.qWait(300)
+        spoken = captured[0] if captured else ""
+        full_ok = (
+            len(captured) == 1
+            and spoken == short_answer          # 2 句 42 字在预算内 → 整篇照念，不截
+            and shown == [short_answer]
+            and chat.reply_display.toPlainText() == "薇尔莉特：" + short_answer
+        )
+
+        captured.clear()
+        shown.clear()
         chat._on_reply(long_answer)
         QTest.qWait(300)
         spoken = captured[0] if captured else ""
-        tts_summary_ok = (
+        trunc_ok = (
             len(captured) == 1
-            and spoken.endswith("即可打开。")
-            and "第三句话" not in spoken
+            and 0 < len(spoken) < len(long_answer)
+            and spoken.endswith("。")            # 停在整句结尾，不切半句、不补「…」
+            and long_answer.startswith(spoken)   # 原文前缀
+            and spoken.count("第") <= 2          # 最多 2 句
+            and len(spoken) <= 100              # 最多 100 字
             and shown == [long_answer]
             and chat.reply_display.toPlainText() == "薇尔莉特：" + long_answer
         )
+        tts_summary_ok = full_ok and trunc_ok
+
+        # 音频未就绪 → 回复框先不打字；on_play 才打字；on_audio_finish 不重复触发
+        captured.clear()
+        shown.clear()
+        gate = {"on_play": None, "on_audio_finish": None}
+
+        def _pending_speak(text, lang="zh", on_play=None, on_audio_finish=None):
+            captured.append(text)
+            gate["on_play"], gate["on_audio_finish"] = on_play, on_audio_finish
+
+        chat_mod.speak = _pending_speak
+        gate_answer = "音频还没合成好，回复框先别打字。"
+        chat._on_reply(gate_answer)
+        QTest.qWait(150)
+        before_ok = shown == [] and len(captured) == 1      # 合成中：回复框没开始打
+        if gate["on_play"]:
+            gate["on_play"]()                               # 第一段音频可播 → 开始打字
+        QTest.qWait(300)
+        after_ok = shown == [gate_answer] and chat.reply_display.toPlainText() == "薇尔莉特：" + gate_answer
+        if gate["on_audio_finish"]:
+            gate["on_audio_finish"]()                       # 播完再回调一次：不能重复打字
+        QTest.qWait(150)
+        tts_gate_ok = before_ok and after_ok and shown == [gate_answer]
     finally:
         chat_mod.TYPEWRITER_INTERVAL_MS = original_interval
         app_config.ENABLE_TTS, chat_mod.speak = original_tts, original_speak
     print("tts_summary:", "OK" if tts_summary_ok else "FAIL")
+    print("tts_gate:", "OK" if tts_gate_ok else "FAIL")
+
+    # 语音状态进记录窗：main._notify → tts_service.notify → tts_status 信号 → _on_tts_status
+    from core import tts_service
+
+    tts_service.notify("[TTS] 测试状态：语音服务已就绪")
+    tts_status_ok = "[TTS] 测试状态：语音服务已就绪" in chat.history_win.text_display.toPlainText()
+    print("tts_status_ui:", "OK" if tts_status_ok else "FAIL")
 
     # 语音伪流式接线（离线替身）：空格按下 → start_listening(on_partial/on_final) →
     # 增量只推输入框不发送 → 松键 stop_listening → 终稿 voice_result →
@@ -357,6 +430,8 @@ def main() -> int:
         and not missing
         and fallback_ok
         and tts_summary_ok
+        and tts_gate_ok
+        and tts_status_ok
         and voice_ok
         and artifact_ok
         and screenshot_ok

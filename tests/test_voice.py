@@ -310,9 +310,21 @@ def test_summarize_keeps_short_answer_as_is():
     assert summarize_for_tts(None) == ""
 
 
-def test_summarize_keeps_only_first_two_sentences():
+def test_summarize_keeps_at_most_max_sentences():
     text = "已生成报错记录。文件在 workspace 目录里。第三句话不该被念。第四句也不念。"
+    assert summarize_for_tts(text, max_sentences=2) == "已生成报错记录。文件在 workspace 目录里。"
+    # 默认预算就是 2 句 / 100 字（约 15 秒语音）：4 句回复只念前两句
     assert summarize_for_tts(text) == "已生成报错记录。文件在 workspace 目录里。"
+    # 预算放宽才整篇念完
+    assert summarize_for_tts(text, max_sentences=4) == text
+
+
+def test_summarize_default_budget_is_100_chars():
+    """默认 100 字：第 2 句放不下就整句不念（不切半句）。"""
+    text = "甲" * 60 + "。" + "乙" * 60 + "。"
+    got = summarize_for_tts(text)
+    assert got == "甲" * 60 + "。"
+    assert len(got) <= 100 and "…" not in got
 
 
 def test_summarize_strips_markdown_and_code_block():
@@ -324,14 +336,23 @@ def test_summarize_strips_markdown_and_code_block():
         "```python\nprint(1)\n```\n\n"
         "如需修改请告诉我。"
     )
-    got = summarize_for_tts(text)
+    got = summarize_for_tts(text, max_sentences=2)
     assert got == "已生成周报文件：workspace/周报.docx"
     for mark in ("#", "*", "`", "print(1)"):
         assert mark not in got
 
 
-def test_summarize_truncates_long_sentence():
-    text = "这是一句特别长的话" * 20 + "。"
+def test_summarize_cuts_at_sentence_boundary_never_mid_sentence():
+    """超预算只整句截断：下一句放不下就整句不念，绝不把一句话切成半句。"""
+    text = "第一句话说完了。第二句话也不短。第三句话就超预算了。"
+    got = summarize_for_tts(text, max_chars=10)          # 只放得下第 1 句（8 字）
+    assert got == "第一句话说完了。"
+    assert not got.endswith("…") and "第二句" not in got
+
+
+def test_summarize_keeps_first_sentence_even_if_over_budget():
+    """第 1 句本身就超预算（没有更小的整句可念）→ 整句保留，不截半句、不补「…」。"""
+    text = "这是一句特别长的话" * 20 + "。第二句不该被念。"
     got = summarize_for_tts(text, max_chars=80)
-    assert got.endswith("…")
-    assert len(got) <= 81
+    assert got == "这是一句特别长的话" * 20 + "。"
+    assert "…" not in got and "第二句" not in got

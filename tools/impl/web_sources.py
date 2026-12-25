@@ -7,6 +7,9 @@
 - 天气 **Open-Meteo**（https://open-meteo.com ，CC BY 4.0）
     geocoding-api.open-meteo.com/v1/search   城市名 → 经纬度
     api.open-meteo.com/v1/forecast           当前实况 + 今日降水概率
+  定位兜底 **Photon**（https://photon.komoot.io ，OSM 数据）：Open-Meteo 的地名索引缺
+  一部分中文市名（项目城市表 59 个里 宣城/淮南/常州/扬州/温州/汕头/厦门/泉州 8 个返回空），
+  这时用它再定一次位，拿到经纬度后仍走 Open-Meteo 的实况接口。
 - 汇率 **Frankfurter**（https://frankfurter.dev ，数据来自欧洲央行 ECB）
     api.frankfurter.app/latest?from=USD&to=CNY
 
@@ -25,6 +28,7 @@ from typing import Any, Mapping
 
 OPEN_METEO_GEOCODE = "https://geocoding-api.open-meteo.com/v1/search"
 OPEN_METEO_FORECAST = "https://api.open-meteo.com/v1/forecast"
+PHOTON_SEARCH = "https://photon.komoot.io/api/"
 FRANKFURTER_LATEST = "https://api.frankfurter.app/latest"
 
 # 秒：单次 HTTP 请求上限。天气要串 2 个请求（定位 + 实况）、汇率也是 2 个，
@@ -39,6 +43,7 @@ __all__ = [
     "fetch_weather",
     "fetch_fx",
     "DEFAULT_TIMEOUT",
+    "PHOTON_SEARCH",
 ]
 
 
@@ -151,20 +156,65 @@ def describe_weather(
     return "，".join(parts) + "。"
 
 
-def fetch_weather(city: str, timeout: float = DEFAULT_TIMEOUT) -> str:
-    """Open-Meteo：城市名 → 经纬度 → 当前实况。失败抛 WebSourceError（调用方回退 wttr.in）。"""
+def _photon_feature(payload: Any) -> dict | None:
+    """从 Photon 的 FeatureCollection 里挑一条「城市级」结果（osm_key == "place"）。
+
+    Photon 按相关度排序，第一条经常是火车站 / 公司（查「宣城」首位是宣城站），
+    所以只认 osm_key == "place" 的；一条都没有就返回 None（交给外层当定位失败）。
+    """
+    features = (payload or {}).get("features") or []
+    for feat in features:
+        if not isinstance(feat, Mapping):
+            continue
+        props = feat.get("properties") or {}
+        coords = (feat.get("geometry") or {}).get("coordinates") or []
+        if props.get("osm_key") == "place" and len(coords) >= 2:
+            return feat
+    return None
+
+
+def _photon_place(feat: Mapping[str, Any]) -> tuple[dict, float, float]:
+    """Photon feature → (describe_weather 用的 place 字典, 纬度, 经度)。"""
+    props = feat.get("properties") or {}
+    lon, lat = (feat.get("geometry") or {}).get("coordinates")[:2]
+    place = {
+        "name": props.get("name") or props.get("city") or "",
+        "country": props.get("country") or "",
+        "admin1": props.get("state") or "",
+    }
+    return place, float(lat), float(lon)
+
+
+def _locate_city(city: str, timeout: float = DEFAULT_TIMEOUT) -> tuple[dict, Any, Any]:
+    """城市名 → (place, 纬度, 经度)。Open-Meteo geocoding 查不到时用 Photon 兜底。
+
+    两条都失败抛 WebSourceError（调用方据此回退 wttr.in）。
+    """
     geo = _get_json(
         OPEN_METEO_GEOCODE,
         {"name": city, "count": 1, "language": "zh", "format": "json"},
         timeout,
     )
     results = (geo or {}).get("results") or []
-    if not results:
-        raise WebSourceError(f"Open-Meteo 查不到这个城市：{city}")
-    place = results[0]
-    lat, lon = place.get("latitude"), place.get("longitude")
-    if lat is None or lon is None:
-        raise WebSourceError("Open-Meteo 定位结果里没有经纬度")
+    if results:
+        place = results[0]
+        lat, lon = place.get("latitude"), place.get("longitude")
+        if lat is None or lon is None:
+            raise WebSourceError("Open-Meteo 定位结果里没有经纬度")
+        return place, lat, lon
+
+    feat = _photon_feature(_get_json(PHOTON_SEARCH, {"q": city, "limit": 5}, timeout))
+    if feat is None:
+        raise WebSourceError(f"查不到这个城市：{city}（Open-Meteo 与 Photon 都没有结果）")
+    return _photon_place(feat)
+
+
+def fetch_weather(city: str, timeout: float = DEFAULT_TIMEOUT) -> str:
+    """城市名 → 经纬度（Open-Meteo，缺中文名时 Photon 兜底）→ Open-Meteo 当前实况。
+
+    任何失败抛 WebSourceError（调用方回退 wttr.in）。
+    """
+    place, lat, lon = _locate_city(city, timeout)
     payload = _get_json(
         OPEN_METEO_FORECAST,
         {

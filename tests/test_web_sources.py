@@ -199,3 +199,80 @@ def test_web_sources_import_does_not_import_requests():
         errors="replace",
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
+
+# ------------------------------------------------------------------ 定位兜底：Open-Meteo 缺中文名 → Photon
+
+
+PHOTON_STATION = {
+    "type": "Feature",
+    "properties": {"osm_key": "railway", "osm_value": "station", "name": "宣城", "city": "宣城市"},
+    "geometry": {"type": "Point", "coordinates": [118.769, 30.949]},
+}
+PHOTON_CITY = {
+    "type": "Feature",
+    "properties": {
+        "osm_key": "place",
+        "osm_value": "city",
+        "name": "宣城市",
+        "state": "安徽省",
+        "country": "中国",
+    },
+    "geometry": {"type": "Point", "coordinates": [118.754, 30.941]},
+}
+
+
+def _weather_fake(monkeypatch, *, geo, photon):
+    """假 _get_json：按 URL 分流（geocode / photon / forecast），并记录每次调用。"""
+    calls: list[tuple[str, dict]] = []
+
+    def fake_get_json(url, params, timeout=ws.DEFAULT_TIMEOUT):
+        calls.append((url, dict(params)))
+        if url == ws.OPEN_METEO_GEOCODE:
+            return geo
+        if url == ws.PHOTON_SEARCH:
+            return photon
+        return {"current": CURRENT, "daily": DAILY}
+
+    monkeypatch.setattr(ws, "_get_json", fake_get_json)
+    return calls
+
+
+def test_fetch_weather_falls_back_to_photon_when_open_meteo_has_no_city(monkeypatch):
+    # 2026-12-25 实测：Open-Meteo geocoding 查「宣城」返回空 results，Photon 能查到
+    calls = _weather_fake(
+        monkeypatch, geo={"results": []}, photon={"features": [PHOTON_STATION, PHOTON_CITY]}
+    )
+    text = fetch_weather("宣城")
+
+    assert "宣城市（中国 安徽省）：多云" in text
+    assert calls[1][0] == ws.PHOTON_SEARCH and calls[1][1]["q"] == "宣城"
+    assert calls[2][0] == ws.OPEN_METEO_FORECAST  # 定位换了，实况接口还是 Open-Meteo
+    assert calls[2][1]["latitude"] == 30.941 and calls[2][1]["longitude"] == 118.754
+
+
+def test_photon_feature_skips_non_place():
+    # 首位是火车站，必须跳过它拿 osm_key == "place" 的城市
+    assert ws._photon_feature({"features": [PHOTON_STATION, PHOTON_CITY]}) is PHOTON_CITY
+    assert ws._photon_feature({"features": [PHOTON_STATION]}) is None
+    assert ws._photon_feature({}) is None
+    assert ws._photon_feature(None) is None
+    # 坐标不完整（只有经度）的也不能要
+    broken = {"properties": {"osm_key": "place"}, "geometry": {"coordinates": [1.0]}}
+    assert ws._photon_feature({"features": [broken]}) is None
+
+
+def test_fetch_weather_raises_when_both_geocoders_fail(monkeypatch):
+    _weather_fake(monkeypatch, geo={"results": []}, photon={"features": []})
+    with pytest.raises(WebSourceError, match="Photon"):
+        fetch_weather("不存在的地方")
+
+
+def test_fetch_weather_propagates_photon_network_error(monkeypatch):
+    def fake_get_json(url, params, timeout=ws.DEFAULT_TIMEOUT):
+        if url == ws.OPEN_METEO_GEOCODE:
+            return {"results": []}
+        raise WebSourceError("请求失败：TimeoutError: boom")
+
+    monkeypatch.setattr(ws, "_get_json", fake_get_json)
+    with pytest.raises(WebSourceError, match="TimeoutError"):
+        fetch_weather("宣城")

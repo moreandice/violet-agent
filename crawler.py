@@ -3,7 +3,23 @@ import json
 import time
 import os
 import traceback
-import akshare as ak
+
+# akshare 懒加载（见 _ak）：它 import 一次要 3~4 秒（连带 pandas / numpy / bs4）。
+# 以前写在模块顶层 → 只要谁 import 了 crawler 就付这 3~4 秒：
+# ui/mascot_window.py 为了 weather 就 `from crawler import weather`，而它又在
+# main() 建窗口的关键路径上 → 窗口出现被拖到 ~4.7s。weather / hot_news 根本用不到
+# akshare，只有 money() / gold() 才用，所以挪到真正用它的那一刻再 import。
+_akshare = None
+
+
+def _ak():
+    """懒加载 akshare 模块（第一次查汇率 / 金价时才 import）。"""
+    global _akshare
+    if _akshare is None:
+        import akshare
+
+        _akshare = akshare
+    return _akshare
 
 CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "cache")
 os.makedirs(CACHE_DIR, exist_ok=True)
@@ -16,7 +32,6 @@ SESSION.headers.update({
     "User-Agent":"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36"
 })
 
-city_last_req = dict()
 _last_global_http = 0.0
 
 def _wait_http_gap():
@@ -48,23 +63,41 @@ def write_cache(cache_name:str,content:str):
     with open(cache_path, 'w', encoding='utf-8') as f:
         json.dump(save_path, f, ensure_ascii=False,indent=2)
 
+WEATHER_FAIL_TEXT = "客人，很抱歉，获取该地天气信息失败，暂时无法为您播报。"
+
+
+def _weather_looks_bad(text:str)->bool:
+    """wttr.in 被限流 / 出错时回的是 HTML 页面（<title>wttr.in — Weather Report</title>）。
+
+    这种「假成功」不能当天气返回，更不能写进缓存——否则 6 小时内的下一次查询
+    读到的还是这张 HTML 错页（2026-12-25 的 bug：weather_宣城.json 里存的就是 HTML）。
+    """
+    head = text.lstrip()[:200].lower()
+    if not head:
+        return True
+    return "<!doctype" in head or "<html" in head or "<title" in head
+
+
 def weather(city:str)->str:
     cache_name = f"weather_{city}"
     content, cache_ts = read_cache(cache_name)
-    last_time = city_last_req.get(city, 0)
-    if content and time.time() - last_time < COOLDOWN:
+    # 新鲜度按缓存自己的写入时间 cache_ts 算。旧写法比的是 city_last_req（进程内字典，
+    # 新进程里是 0）→ 跨进程第一次永远读不到缓存、必然重发一次请求，缓存形同虚设。
+    if content and time.time() - cache_ts < COOLDOWN:
         return content
     try:
         _wait_http_gap()
         url = f"https://wttr.in/{city}?format=4&lang=zh"
         response = SESSION.get(url,timeout=5)
         content = response.text[:1000].strip()
+        if response.status_code != 200 or _weather_looks_bad(content):
+            # 不写缓存：这张错页不能留给下一次
+            return WEATHER_FAIL_TEXT
         write_cache(cache_name,content)
-        city_last_req[city] = time.time()
         return content
     except Exception as e:
         traceback.print_exc()
-        return "客人，很抱歉，获取该地天气信息失败，暂时无法为您播报。"
+        return WEATHER_FAIL_TEXT
 
 def hot_news()->str:
     cache_name = "hot_news"
@@ -108,7 +141,7 @@ def money()->str:
     out_lines = []
     try:
         _wait_http_gap()
-        df_usd = ak.fx_quote_baidu(symbol="美元")
+        df_usd = _ak().fx_quote_baidu(symbol="美元")
         price_usd = df_usd.iloc[0]["现价"]
         out_lines.append(f"美元兑人民币：{price_usd}")
     except Exception as e:
@@ -116,7 +149,7 @@ def money()->str:
         out_lines.append("美元汇率获取失败")
 
     try:
-        df_jpy = ak.fx_quote_baidu(symbol="日元")
+        df_jpy = _ak().fx_quote_baidu(symbol="日元")
         price_jpy = df_jpy.iloc[0]["现价"]
         out_lines.append(f"日元兑人民币：{price_jpy}")
     except Exception as e:
@@ -124,7 +157,7 @@ def money()->str:
         out_lines.append("日元汇率获取失败")
 
     try:
-        df_gold = ak.spot_hist_sge(symbol="Au99.99")
+        df_gold = _ak().spot_hist_sge(symbol="Au99.99")
         latest = df_gold.iloc[-1]
         gold_price = latest["close"]
         gold_date = str(latest["date"])
@@ -152,7 +185,7 @@ def gold()->str:
 
     try:
         _wait_http_gap()
-        df_gold = ak.spot_hist_sge(symbol="Au99.99")
+        df_gold = _ak().spot_hist_sge(symbol="Au99.99")
         latest = df_gold.iloc[-1]
         gold_price = latest["close"]
         gold_date = str(latest["date"])

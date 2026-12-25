@@ -15,8 +15,9 @@
 新源只提供「拿数据 + 拼成中文」的函数（见 ``tools/impl/web_sources.py``），
 本层负责挑源、兜底、把一切失败折成 ``ToolResult(ok=False)``。
 
-crawler 是懒加载的（它会 `import akshare`，约 2 秒）：只 import 本模块不会变慢，
-第一次真正调用工具时才触发。
+crawler 与 akshare 都是懒加载的：只 import 本模块不会变慢；第一次真正调用工具时才
+import crawler（它本身已是毫秒级）；只有走到 money() / gold()（akshare 兜底汇率 / 金价）
+才会付 `import akshare` 的 3~4 秒 —— 那是用户明确问了汇率/金价才走的路，不在启动链路上。
 """
 
 from __future__ import annotations
@@ -31,7 +32,7 @@ _FAILURE_MARKERS = ("很抱歉", "暂时无法", "获取失败", "出现故障")
 
 
 def _crawler():
-    """懒加载 crawler 模块（import 它就要 2 秒的 akshare）。"""
+    """懒加载 crawler 模块（crawler 自身毫秒级；akshare 在 money/gold 里再懒一层）。"""
     import crawler
 
     return crawler

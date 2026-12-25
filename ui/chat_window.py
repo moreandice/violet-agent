@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import html
 import json
+import threading
 from pathlib import Path
 
 from PyQt6.QtCore import Qt, QTimer, QUrl, pyqtSignal
@@ -27,6 +28,7 @@ from PyQt6.QtWidgets import (
 import app_config
 import runtime
 from agent.trace import AgentResult, JsonlTrace
+from core import tts_service
 from core.logging_setup import logger
 from core.tts import check_api, speak, summarize_for_tts
 import core.tts as tts_mod
@@ -162,6 +164,11 @@ class ChatWindow(QMainWindow):
     play_started = pyqtSignal(str)
     voice_result = pyqtSignal(str)
     voice_partial = pyqtSignal(str)  # 伪流式增量文本（后台线程 emit → 主线程槽）
+    tts_status = pyqtSignal(str)  # 语音状态文本（服务就绪 / 预热完成 / 播报进度）
+    # 开机问候：播报线程（main 的看门线程 → core.tts.announce_greeting）只 emit 这两个信号，
+    # 由主线程槽切立绘（控件只能在主线程碰）。与回答播报共用同一套「说话 / 待机」立绘。
+    greeting_started = pyqtSignal()
+    greeting_finished = pyqtSignal()
 
     def __init__(self, mascot_window) -> None:
         super().__init__()
@@ -172,6 +179,9 @@ class ChatWindow(QMainWindow):
         self.play_started.connect(self._on_play_started)
         self.voice_result.connect(self._on_voice_result)
         self.voice_partial.connect(self._on_voice_partial)
+        self.tts_status.connect(self._on_tts_status)
+        self.greeting_started.connect(self._on_greeting_started)
+        self.greeting_finished.connect(self._on_greeting_finished)
         self._bind_tts_log()
 
         self._worker: AgentWorker | None = None
@@ -255,7 +265,9 @@ class ChatWindow(QMainWindow):
         self.input_box.installEventFilter(self)
         layout.addWidget(self.input_box)
 
-        check_api()  # 启动时探一次 GPT-SoVITS 服务，日志里能看到连没连上
+        # 启动时探一次 GPT-SoVITS：连不上要等满 3s 超时，放后台线程，别卡窗口第一次绘制
+        # （探到没有也没关系：看门线程会等它真就绪再预热 + 播问候）
+        threading.Thread(target=check_api, name="tts-api-check", daemon=True).start()
         self._setup_hotkey()
         self.setFocus()
 
@@ -391,9 +403,19 @@ class ChatWindow(QMainWindow):
     # ------------------------------------------------------------ 日志
 
     def _bind_tts_log(self) -> None:
-        # TTS 模块自己的日志也倒进记录窗，方便看合成/播放进度
-        win = self.history_win
-        tts_mod._log = lambda *a: win.append(" ".join(str(x) for x in a))
+        # 语音相关的两路文本都倒进记录窗（用户看得见）：
+        #   ① core.tts 自己的日志（合成/播放进度）→ 接管 tts_mod._log
+        #   ② main 看门线程的语音状态（服务就绪 / 预热完成 / 开机播报）→ tts_service.subscribe
+        # 两路都来自后台线程：统一 emit tts_status 信号（队列连接 → 主线程槽写控件），
+        # 不直接碰 QTextEdit（Qt 控件不是线程安全的）。
+        tts_mod._log = lambda *a: self.tts_status.emit(" ".join(str(x) for x in a))
+        tts_service.subscribe(self.tts_status.emit)
+
+    def _on_tts_status(self, msg: str) -> None:
+        """主线程槽：语音状态文本进记录窗。"""
+        if not msg.endswith("\n"):
+            msg += "\n"
+        self._log_history(msg)
 
     def _log_history(self, msg: str) -> None:
         self.history_win.append(msg)
@@ -652,24 +674,56 @@ class ChatWindow(QMainWindow):
     def _on_reply(self, answer: str) -> None:
         self._log_history(f"薇尔莉特：{answer}\n")
 
-        # 文字先上屏：打字机 + 立绘切"说话"。语音是锦上添花，不能扣着文字等 TTS ——
-        # 以前 play_started 要等第一段合成完成才发，GPT-SoVITS 冷启动时文字要干等十几秒。
-        self.play_started.emit(answer)
+        # 回复区开始打字只允许启动一次（打字机 + 立绘切「说话」）；可能从后台线程被调，
+        # play_started 是 Qt 信号 → 自动排队回主线程，控件只在主线程碰。
+        started = {"done": False}
+
+        def _start_text_once() -> None:
+            if started["done"]:
+                return
+            started["done"] = True
+            self.play_started.emit(answer)
 
         if not app_config.ENABLE_TTS:
+            _start_text_once()
             return
 
-        # 摘要播报：只念前两句（≤80 字）；回复区 / 侧栏仍显示全文。
-        # 中→日翻译交给 speak() 的后台线程做（内部 translate_for_tts），别在 UI 线程里卡。
+        # 口播稿：整句截断的摘要（不切半句）；回复区 / 侧栏仍显示全文。
         spoken = summarize_for_tts(answer)
+        if not spoken:
+            _start_text_once()
+            return
+
+        # 「音频能播了，回复框才打字」：speak() 在第一段音频合成完、马上要开播的那一刻回调
+        # on_play（后台线程 → play_started 信号 → 主线程 _on_play_started）。
+        # 最新一条说了算（docs 10.13）：新问题一来，speak() 立刻打断上一段的朗读（旧的那条仍会
+        # 回调 on_audio_finish → _start_text_once，所以它的文字照样会打出来，不会丢）。
+        # 合成失败 / 抛异常 → on_audio_finish 兜底把文字打出来，回复区不能空着。
+        # 中→日翻译交给 speak() 的后台线程做（内部 translate_for_tts），别在 UI 线程里卡。
         try:
-            speak(spoken, lang=runtime.tts_lang)
+            speak(
+                spoken,
+                lang=runtime.tts_lang,
+                on_play=_start_text_once,
+                on_audio_finish=_start_text_once,
+            )
         except Exception:
             logger.exception("[chat] TTS 启动异常，本条只显示文字")
+            _start_text_once()
 
     def _on_play_started(self, text: str) -> None:
         self.mascot_win.switch_talk(text)
         self._typewriter("薇尔莉特：", text, 0)
+
+    # -------------------------------------------------------- 开机问候的立绘
+
+    def _on_greeting_started(self) -> None:
+        """主线程槽：开机问候要出声了 → 切「说话」立绘（和回答朗读同一个状态）。"""
+        self.mascot_win.switch_talk()
+
+    def _on_greeting_finished(self) -> None:
+        """主线程槽：问候播完 → 立绘回「待机」。"""
+        self.mascot_win.reset_idle()
 
     def _typewriter(self, prefix: str, full: str, idx: int) -> None:
         if idx == 0:
@@ -702,8 +756,23 @@ class ChatWindow(QMainWindow):
         self.setFocus()
 
     def closeEvent(self, event) -> None:
-        """窗口关闭时注销 Windows 全局热键，避免后台消息线程泄漏。"""
+        """窗口关闭时收尾：注销全局热键、作废录音会话、等 Agent 线程退出。
+
+        进程里的东西分两类：
+        - 子进程（main.py 拉起的 GPT-SoVITS）：由 main.py 的 finally 杀整棵进程树，不归这里管；
+        - 进程内的线程，归这里管：
+          * 热键线程阻塞在 GetMessageW 里，必须 PostThreadMessageW(WM_QUIT) 才会退出（否则泄漏）；
+          * 录音线程是 daemon，作废会话后它不再回调（窗口都关了，别往控件发信号）；
+          * AgentWorker 是 QThread（不是 daemon）：跑到一半就退出进程会触发 Qt 的
+            “QThread: Destroyed while thread is still running” 直接 abort，所以先等它收尾。
+        """
         if self._hotkey is not None:
             self._hotkey.stop()
             self._hotkey = None
+        cancel_listening()
+        worker = self._worker
+        if worker is not None and worker.isRunning():
+            worker.requestInterruption()
+            if not worker.wait(3000):
+                logger.warning("[chat] 关闭窗口时 AgentWorker 仍在运行（等 3s 未结束）")
         super().closeEvent(event)

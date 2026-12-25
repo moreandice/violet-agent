@@ -85,6 +85,9 @@ TTS_API_URL = (
 ).rstrip("/")
 # 冷启动预算：GPT-SoVITS 从拉起 → 端口可应答实测 ~34s；超过这么多秒还没就绪就不再等
 TTS_READY_TIMEOUT = _number("TTS_READY_TIMEOUT", 120.0)
+# 退出时是否连「复用的既有实例」也一起结束（默认 true：退出 = 不用了，下次启动重新预热）。
+# 自己拉起的那个无论如何都会结束；写 false 才回到「别人起的实例不归我们管」的老行为。
+TTS_KILL_ON_EXIT = _flag("TTS_KILL_ON_EXIT", True)
 LOG_LEVEL = _text("LOG_LEVEL", "INFO") or "INFO"
 
 # ===== 大模型（第 0 周用来确认"模型能通"；第 2 周起由 llm/client.py 的 LLMClient.from_config() 读取）=====
