@@ -51,7 +51,8 @@ agent-assistant/
 ├── core/
 │   ├── logging_setup.py    loguru 封装 + 标准库兜底        ← 新增
 │   ├── llm_api.py          第 0 周保底版模型调用            ← 第 2 周被 llm/client.py 取代
-│   ├── tts.py              GPT-SoVITS + m2m100 中日翻译    ← 原样，只修了输出目录解析
+│   ├── tts.py              GPT-SoVITS + m2m100 中日翻译（m2m100 惰性加载，import 不再卡 19s）
+│   ├── tts_service.py      TTS 服务就绪探测 / 冷启动窗口（只依赖 requests，毫秒级 import） ← 新增
 │   └── tts_summary.py      摘要播报：去 markdown → 取前两句 → ≤80 字  ← 新增（M4-3）
 │
 ├── ui/
@@ -105,11 +106,29 @@ python main.py                            # 真正启动桌面宠物
 | 命令 | 结果 |
 |---|---|
 | `python -m pytest tests\test_m4_e2e.py -q` | 2 passed（需 `python-docx`；已装 1.2.0，未装时这 2 条自动 skipped） |
+| `python -m pytest tests -q -rs` | 527 passed, 1 skipped（全量离线；skip 是 Windows 无符号链接权限的 1 条） |
 | `python -m core.llm_api` | `[LLM] ok 8.72s model=doubao-seed-2-0-lite-260428 tokens=521` → `探针通过` |
 | `python smoke_ui.py` | `WINDOW OK idle_null=False …` → `CLOSED OK`，exit=0 |
 | `python main.py` | 需在真实桌面上人工确认（置顶、透明、拖拽、录一句语音） |
 
 探针通过说明 key、模型名、网络三件事都正常，日志同时写进 `data/logs/app_YYYYMMDD.log`。
+
+### 语音（TTS）启动时间线
+
+本机实测（RTX 4060 Laptop 8G）：GPT-SoVITS `api_v2.bat` 冷启动约 32–34 秒，首次合成另付 ~9–15 秒
+（cuDNN 自动调优 + 参考音频特征提取），之后每句 3.4–3.8 秒。优化后 `main.py` 的时间线：
+
+| 时刻 | 发生什么 |
+|---|---|
+| t≈0s | 读配置 → 立刻后台 `Popen` 拉起 GPT-SoVITS（不等它） |
+| t≈2s | 窗口可输入；`core.tts` 不再在 import 时加载 m2m100（改成第一次翻译时才加载） |
+| t≈33s | 看门线程探测到 9880 端口有 HTTP 响应（含 404）→ 日志「语音服务已就绪」 |
+| t≈33–45s | 后台用 `TTS_WARMUP_TEXT` 合成一句垫掉首调用开销 → 日志「预热完成…可以开始演示了」 |
+| 之后 | 文字先上屏再播报，每句 3–4 秒；启动窗口内的第一句会等就绪后自动重试一次 |
+
+演示前若已手动开过 `api_v2.bat`，`main.py` 探测到已就绪会直接复用，不会拉起第二个、也不报错。
+想调这两个行为可在 `config.env` 里加 `TTS_READY_TIMEOUT=120`、`TTS_WARMUP_TEXT=你好，我在。`
+（留空则不预热）；不写走默认值。
 
 ### 环境是怎么来的（换机复现时照这个走）
 
@@ -172,8 +191,9 @@ uv pip install --python ".venv\Scripts\python.exe" -r requirements.txt `
 
 ## 六、几条别踩的坑
 
-1. **不要在 `main.py` 顶部 import `ui.*`**。`core.tts` 会在 import 时加载 m2m100（418M），
-   放进来会让日志没配好就先卡 10 秒，报错也进不了日志文件。现在的写法是函数内延迟导入。
+1. **不要在 `main.py` 顶部 import `ui.*`**。`ui.*` 会拉起 PyQt，放进来会让日志没配好就先卡住，
+   报错也进不了日志文件；现在的写法是函数内延迟导入。`core.tts` 本身已经是惰性的（m2m100 第一次
+   翻译才加载），但 PyQt/窗口初始化仍应排在日志与 TTS 拉起之后。
 2. **UI 线程里不要碰网络**。`AIWorker` 是 QThread，Agent 循环上线后同样必须跑在 QThread 里，
    否则窗口直接假死。
 3. **`config.env` 不要提交**。`.gitignore` 已经排除，密钥只在本地。

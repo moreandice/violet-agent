@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import html
 import json
-import threading
 from pathlib import Path
 
 from PyQt6.QtCore import Qt, QTimer, QUrl, pyqtSignal
@@ -29,7 +28,7 @@ import app_config
 import runtime
 from agent.trace import AgentResult, JsonlTrace
 from core.logging_setup import logger
-from core.tts import check_api, speak, summarize_for_tts, translate_for_tts
+from core.tts import check_api, speak, summarize_for_tts
 import core.tts as tts_mod
 from memory.long_term import LongTermMemory
 from memory.reflection import ReflectionStore
@@ -653,41 +652,20 @@ class ChatWindow(QMainWindow):
     def _on_reply(self, answer: str) -> None:
         self._log_history(f"薇尔莉特：{answer}\n")
 
-        if app_config.ENABLE_TTS:
-            # 摘要播报：只念前两句（≤80 字）；回复区 / 侧栏仍显示全文
-            spoken = summarize_for_tts(answer)
-            if runtime.tts_lang == "ja" and not any(
-                "\u3040" <= c <= "\u30ff" for c in spoken
-            ):
-                text_speak, actual_lang = translate_for_tts(spoken, runtime.tts_lang)
-            else:
-                text_speak, actual_lang = spoken, runtime.tts_lang
+        # 文字先上屏：打字机 + 立绘切"说话"。语音是锦上添花，不能扣着文字等 TTS ——
+        # 以前 play_started 要等第一段合成完成才发，GPT-SoVITS 冷启动时文字要干等十几秒。
+        self.play_started.emit(answer)
 
-            played = threading.Event()
+        if not app_config.ENABLE_TTS:
+            return
 
-            def _on_play() -> None:
-                played.set()
-                self.play_started.emit(answer)
-
-            def _on_finish() -> None:
-                # TTS 服务没开 / 没有有效句子 / 全部合成失败时，降级为纯文字显示
-                if not played.is_set():
-                    self.play_started.emit(answer)
-
-            # 立绘回待机由 mascot 自己的 60s 计时器负责，这里只管触发"开始说话"
-            try:
-                speak(
-                    text_speak,
-                    lang=actual_lang,
-                    on_play=_on_play,
-                    on_audio_finish=_on_finish,
-                )
-            except Exception:
-                logger.exception("[chat] TTS 启动异常，降级为纯文字回复")
-                self.play_started.emit(answer)
-        else:
-            self.reply_display.setPlainText(f"薇尔莉特：{answer}")
-            self._restore_input()
+        # 摘要播报：只念前两句（≤80 字）；回复区 / 侧栏仍显示全文。
+        # 中→日翻译交给 speak() 的后台线程做（内部 translate_for_tts），别在 UI 线程里卡。
+        spoken = summarize_for_tts(answer)
+        try:
+            speak(spoken, lang=runtime.tts_lang)
+        except Exception:
+            logger.exception("[chat] TTS 启动异常，本条只显示文字")
 
     def _on_play_started(self, text: str) -> None:
         self.mascot_win.switch_talk(text)

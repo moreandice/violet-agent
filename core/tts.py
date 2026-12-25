@@ -1,3 +1,13 @@
+"""GPT-SoVITS 语音合成 + 中→日翻译（m2m100）。
+
+两条重要约定（都是"启动速度"踩出来的）：
+1. **本模块 import 必须是毫秒级的**：m2m100（418M）改成惰性加载（见 `_get_m2m`）。
+   以前模块一被 import 就加载模型（实测 19s），而 main.py 要在这之前把 GPT-SoVITS
+   拉起来（冷启动 ~34s），两段等待只能串行；现在 import 完立刻拉起，两者并行。
+2. **冷启动不是失败**：服务没起来时 synthesize() 先等它就绪（预算 TTS_READY_TIMEOUT）
+   再重试一次；就绪后 warm_up() 先合成一句，垫掉"首句 ~15s"的固定开销。
+"""
+
 import sys
 import os
 os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
@@ -7,52 +17,25 @@ import threading
 import re
 import base64
 import hashlib
+import time
 from concurrent.futures import ThreadPoolExecutor, wait
-import torch
 from dotenv import load_dotenv
-from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
 from functools import lru_cache
+
+import app_config
+from core import tts_service
 from core.tts_summary import summarize_for_tts  # 摘要播报（纯文本工具，独立模块）
 
 TTS_SESSION = requests.Session()
-DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 MODEL_NAME = "facebook/m2m100_418M"
+
+load_dotenv(os.path.join(os.path.dirname(__file__), "..", "config.env"))
 
 # 国内直连 huggingface.co 基本连不通（WinError 10060），而模型只要下载过一次
 # 就已经在本地缓存里了。所以默认先用 local_files_only 离线加载，失败再走网络。
 M2M100_LOCAL_ONLY = os.getenv("M2M100_LOCAL_ONLY", "true").lower() == "true"
 
-_MODEL_KW = dict(
-    torch_dtype=torch.float16 if DEVICE == "cuda" else torch.float32,
-    device_map="auto" if DEVICE == "cuda" else None,
-    low_cpu_mem_usage=True,
-    attn_implementation="sdpa",
-)
-
-
-def _load_m2m100(local_only: bool):
-    tok = AutoTokenizer.from_pretrained(MODEL_NAME, local_files_only=local_only)
-    mdl = AutoModelForSeq2SeqLM.from_pretrained(
-        MODEL_NAME, local_files_only=local_only, **_MODEL_KW
-    )
-    return tok, mdl
-
-
-try:
-    tokenizer, model = _load_m2m100(local_only=M2M100_LOCAL_ONLY)
-except Exception as _exc:  # 缓存里没有（第一次运行），退回联网下载
-    if not M2M100_LOCAL_ONLY:
-        raise
-    print(f"[TTS] 本地缓存加载失败，改为联网下载：{type(_exc).__name__}: {_exc}", file=sys.stderr)
-    tokenizer, model = _load_m2m100(local_only=False)
-if DEVICE == "cpu":
-    model.to(DEVICE)
-model.eval()
-
-load_dotenv(os.path.join(os.path.dirname(__file__), "..", "config.env"))
-
-
-TTS_API_URL = os.getenv("TTS_API_URL", "http://127.0.0.1:9880").rstrip("/")
+TTS_API_URL = tts_service.api_url()
 REF_AUDIO = os.getenv("TTS_REF_AUDIO_PATH", "")
 PROMPT_TEXT = os.getenv("TTS_PROMPT_TEXT", "")
 PROMPT_LANG = os.getenv("TTS_PROMPT_LANG", "ja")
@@ -77,21 +60,73 @@ def _log(*args):
     with _stderr_lock:
         print(*args, file=sys.stderr, flush=True)
 
-def check_api():
-    try:
-        requests.get(f"{TTS_API_URL}/", timeout=3)
-        print(f"[TTS] API 连接正常 -> {TTS_API_URL}")
-        return True
-    except Exception:
-        print(f"[TTS] 无法连接 {TTS_API_URL}")
-        return False
 
-# ===== 中日翻译模型 =====
+def check_api() -> bool:
+    """探一次 GPT-SoVITS：有 HTTP 响应就算就绪。
+
+    连不上不代表坏了：多半是刚拉起、还在冷启动（实测 ~34s）。就绪后 main.py 的
+    看门线程会写"已就绪"日志并做预热，不用用户干预。
+    """
+    if tts_service.is_ready(timeout=3):
+        _log(f"[TTS] API 连接正常 -> {TTS_API_URL}")
+        return True
+    _log(f"[TTS] 语音服务尚未就绪（{TTS_API_URL}）：仍在启动或未开启，就绪后自动恢复朗读")
+    return False
+
+
+# ===== 中日翻译模型（m2m100，惰性加载） =====
+_M2M_LOCK = threading.Lock()
+_M2M = None  # (device, tokenizer, model)
+
+
+def _get_m2m():
+    """首次用到中→日翻译时才加载 m2m100（418M，实测 15~19s），之后复用。"""
+    global _M2M
+    if _M2M is not None:
+        return _M2M
+    with _M2M_LOCK:
+        if _M2M is not None:
+            return _M2M
+        import torch
+        from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
+
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        model_kw = dict(
+            torch_dtype=torch.float16 if device == "cuda" else torch.float32,
+            device_map="auto" if device == "cuda" else None,
+            low_cpu_mem_usage=True,
+            attn_implementation="sdpa",
+        )
+
+        def _load(local_only: bool):
+            tok = AutoTokenizer.from_pretrained(MODEL_NAME, local_files_only=local_only)
+            mdl = AutoModelForSeq2SeqLM.from_pretrained(
+                MODEL_NAME, local_files_only=local_only, **model_kw
+            )
+            return tok, mdl
+
+        try:
+            tokenizer, model = _load(local_only=M2M100_LOCAL_ONLY)
+        except Exception as exc:  # 缓存里没有（第一次运行），退回联网下载
+            if not M2M100_LOCAL_ONLY:
+                raise
+            _log(f"[TTS] 本地缓存加载失败，改为联网下载：{type(exc).__name__}: {exc}")
+            tokenizer, model = _load(local_only=False)
+        if device == "cpu":
+            model.to(device)
+        model.eval()
+        _M2M = (device, tokenizer, model)
+        return _M2M
+
+
 @lru_cache(maxsize=1500)
 def local_zh2ja(text: str) -> str:
     if not text.strip():
         return ""
-    inputs = tokenizer(text, return_tensors="pt", truncation=True, max_length=512).to(DEVICE)
+    import torch
+
+    device, tokenizer, model = _get_m2m()
+    inputs = tokenizer(text, return_tensors="pt", truncation=True, max_length=512).to(device)
     forced_bos_token_id = tokenizer.get_lang_id("ja")
     with torch.no_grad():
         outputs = model.generate(
@@ -141,9 +176,16 @@ def _tts_cache_path(text: str, lang: str) -> str:
     key = hashlib.md5(f"{text}|{lang}|{PROMPT_TEXT}|{REF_AUDIO}".encode()).hexdigest()
     return os.path.join(CACHE_DIR, f"{key}.wav")
 
-def synthesize(text: str, lang: str) -> str | None:
+def synthesize(text: str, lang: str, use_cache: bool = True) -> str | None:
+    """调 GPT-SoVITS 合成一段文本 → 返回 wav 路径；失败返回 None。
+
+    use_cache=False 跳过缓存直接合成（预热专用：GPU 冷进程的第一句要 ~15s，
+    缓存命中垫不掉这个开销）。
+    连接失败且服务还在冷启动窗口内：等它就绪（预算见 TTS_READY_TIMEOUT）再重试一次 ——
+    这样"刚启动就问了一句"不会再直接掉进降级分支。
+    """
     cached = _tts_cache_path(text, lang)
-    if os.path.exists(cached):
+    if use_cache and os.path.exists(cached):
         _log(f"[TTS缓存命中] {text[:10]}...")
         return cached
     save_path = os.path.join(OUTPUT_DIR, f"{uuid.uuid4().hex[:8]}.wav")
@@ -160,31 +202,76 @@ def synthesize(text: str, lang: str) -> str | None:
         "speed_factor": 1.15,
         "media_type": "wav",
     }
-    try:
-        resp = TTS_SESSION.post(f"{TTS_API_URL}/tts", json=payload, timeout=TTS_TIMEOUT)
-        if resp.status_code == 200:
-            ct = resp.headers.get("Content-Type", "")
-            if "audio" in ct or "octet-stream" in ct or len(resp.content) > 500:
+    resp = None
+    for attempt in (1, 2):
+        try:
+            resp = TTS_SESSION.post(f"{TTS_API_URL}/tts", json=payload, timeout=TTS_TIMEOUT)
+            break
+        except Exception as e:
+            budget = tts_service.boot_remaining()  # >0 = 服务还在冷启动，值得等
+            if attempt == 1 and budget > 0:
+                waited_from = budget
+                if tts_service.wait_until_ready(budget):
+                    _log(f"[TTS] 语音服务刚就绪（等了 {waited_from - tts_service.boot_remaining():.0f}s），重试本次合成")
+                    continue
+            _log(f"[TTS合成异常 {text[:10]}: {e}")
+            return None
+    if resp is None:
+        return None
+    if resp.status_code == 200:
+        ct = resp.headers.get("Content-Type", "")
+        if "audio" in ct or "octet-stream" in ct or len(resp.content) > 500:
+            with open(save_path, "wb") as f:
+                f.write(resp.content)
+            with open(cached, "wb") as f:
+                f.write(resp.content)
+            _log(f"[TTS生成新音频] {text[:10]}...")
+            _mark_warmed()
+            return save_path
+        try:
+            data = resp.json()
+            b64 = data.get("audio") or data.get("data")
+            if b64:
                 with open(save_path, "wb") as f:
-                    f.write(resp.content)
+                    f.write(base64.b64decode(b64))
                 with open(cached, "wb") as f:
-                    f.write(resp.content)
-                _log(f"[TTS生成新音频] {text[:10]}...")
+                    f.write(base64.b64decode(b64))
+                _mark_warmed()
                 return save_path
-            try:
-                data = resp.json()
-                b64 = data.get("audio") or data.get("data")
-                if b64:
-                    with open(save_path, "wb") as f:
-                        f.write(base64.b64decode(b64))
-                    with open(cached, "wb") as f:
-                        f.write(base64.b64decode(b64))
-                    return save_path
-            except Exception:
-                pass
-    except Exception as e:
-        _log(f"[TTS合成异常 {text[:10]}: {e}")
+        except Exception:
+            pass
     return None
+
+
+_WARMED = False
+
+
+def _mark_warmed() -> None:
+    """记下"这个 GPT-SoVITS 进程已经跑过至少一次真合成"。"""
+    global _WARMED
+    _WARMED = True
+
+
+def warm_up() -> float | None:
+    """服务就绪后先合成一句，把"首句固定开销"从用户身上挪到启动阶段。
+
+    实测：新起的 GPT-SoVITS 进程第一句 ~14.7s（cuDNN 自动调优 + 参考音频特征提取），
+    之后稳定在 ~3.5s/句。
+    返回本次预热耗时（秒）；已预热过 / TTS_WARMUP_TEXT 留空 / 失败 → None。
+    """
+    if _WARMED:
+        return None
+    text = (app_config.TTS_WARMUP_TEXT or "").strip()
+    if not text:
+        return None
+    _mark_warmed()  # 先占位：并发时只预热一次
+    t0 = time.monotonic()
+    wav = synthesize(text, "zh", use_cache=False)
+    cost = time.monotonic() - t0
+    if wav is None:
+        _log("[TTS] 预热失败：服务可能没起来（不影响文字回复，首句朗读会慢一点）")
+        return None
+    return cost
 
 
 def play_audio(file_path: str):
