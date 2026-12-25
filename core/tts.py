@@ -5,7 +5,8 @@
    以前模块一被 import 就加载模型（实测 19s），而 main.py 要在这之前把 GPT-SoVITS
    拉起来（冷启动 ~34s），两段等待只能串行；现在 import 完立刻拉起，两者并行。
 2. **冷启动不是失败**：服务没起来时 synthesize() 先等它就绪（预算 TTS_READY_TIMEOUT）
-   再重试一次；就绪后 warm_up() 先合成一句，垫掉"首句 ~15s"的固定开销。
+   再重试一次；就绪后 warm_up() 先合成固定问候语，垫掉"首句 ~15s"的固定开销，
+   并把中 / 日两版音频永久存到 tts_output/permanent/（每次开机第一句用它，不清除）。
 """
 
 import sys
@@ -17,12 +18,12 @@ import threading
 import re
 import base64
 import hashlib
+import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
 from dotenv import load_dotenv
 from functools import lru_cache
 
-import app_config
 from core import tts_service
 from core.tts_summary import summarize_for_tts  # 摘要播报（纯文本工具，独立模块）
 
@@ -70,7 +71,7 @@ def check_api() -> bool:
     if tts_service.is_ready(timeout=3):
         _log(f"[TTS] API 连接正常 -> {TTS_API_URL}")
         return True
-    _log(f"[TTS] 语音服务尚未就绪（{TTS_API_URL}）：仍在启动或未开启，就绪后自动恢复朗读")
+    _log(f"[TTS] 语音服务尚未就绪（{TTS_API_URL}）：仍在启动或未开启，请稍后")
     return False
 
 
@@ -172,6 +173,20 @@ def _translate_zh_to_ja(raw_text: str):
 CACHE_DIR = os.path.join(OUTPUT_DIR, "cache")
 os.makedirs(CACHE_DIR, exist_ok=True)
 
+# ===== 固定问候语：TTS 就绪后预热的第一句 =====
+# 中文 / 日文两版；合成完永久存放在 OUTPUT_DIR/permanent/（clear_history_audio 不清它）。
+# 每次开机第一句都用它 —— 存过就直接复用文件，不再重新合成。
+GREETING_TEXT_ZH = "客人您好，有什么可以帮助您？"
+GREETING_TEXT_JA = "お客様、こんにちは。どのようなご用件でしょうか？"
+GREETING_TEXTS = {"zh": GREETING_TEXT_ZH, "ja": GREETING_TEXT_JA}
+PERMANENT_DIR = os.path.join(OUTPUT_DIR, "permanent")
+os.makedirs(PERMANENT_DIR, exist_ok=True)
+
+
+def greeting_audio_path(lang: str) -> str:
+    """固定问候音频的永久路径：tts_output/permanent/greeting_{zh|ja}.wav"""
+    return os.path.join(PERMANENT_DIR, f"greeting_{lang}.wav")
+
 def _tts_cache_path(text: str, lang: str) -> str:
     key = hashlib.md5(f"{text}|{lang}|{PROMPT_TEXT}|{REF_AUDIO}".encode()).hexdigest()
     return os.path.join(CACHE_DIR, f"{key}.wav")
@@ -252,26 +267,57 @@ def _mark_warmed() -> None:
     _WARMED = True
 
 
-def warm_up() -> float | None:
-    """服务就绪后先合成一句，把"首句固定开销"从用户身上挪到启动阶段。
+def ensure_greeting_audio(lang: str = "zh", force: bool = False) -> str | None:
+    """保证固定问候语（「客人您好，有什么可以帮助您？」）的音频已生成并永久保存。
 
-    实测：新起的 GPT-SoVITS 进程第一句 ~14.7s（cuDNN 自动调优 + 参考音频特征提取），
-    之后稳定在 ~3.5s/句。
-    返回本次预热耗时（秒）；已预热过 / TTS_WARMUP_TEXT 留空 / 失败 → None。
+    - 已经存过（permanent/greeting_{lang}.wav 非空）且 force=False → 直接复用，
+      以后每次开机都不用为它再花 3~4 秒
+    - 没存过 / force=True → 调 GPT-SoVITS 合成（use_cache=False：必须真跑一次推理，
+      才垫得掉新进程"首句 ~15s"的固定开销），原子落盘（先写 .tmp 再 os.replace）
+    返回 wav 路径；lang 不支持 / 合成失败 → None。
+    """
+    text = GREETING_TEXTS.get(lang)
+    if not text:
+        return None
+    dest = greeting_audio_path(lang)
+    if not force and os.path.isfile(dest) and os.path.getsize(dest) > 0:
+        _log(f"[TTS] 固定问候音频复用（{lang}）：{os.path.basename(dest)}")
+        return dest
+    wav = synthesize(text, lang, use_cache=False)
+    if not wav or not os.path.isfile(wav):
+        return None
+    try:
+        os.makedirs(PERMANENT_DIR, exist_ok=True)
+        tmp = dest + ".tmp"
+        shutil.copyfile(wav, tmp)
+        os.replace(tmp, dest)
+    except OSError as err:
+        _log(f"[TTS] 固定问候音频永久保存失败（{lang}）：{err}")
+        return None
+    _log(f"[TTS] 固定问候音频已永久保存（{lang}）：{os.path.basename(dest)}")
+    return dest
+
+
+def warm_up() -> float | None:
+    """服务就绪后先合成固定问候语，把"首句固定开销"从用户身上挪到启动阶段。
+
+    固定问候语「客人您好，有什么可以帮助您？」有中 / 日两个版本，音频永久存到
+    tts_output/permanent/（clear_history_audio 不清）：
+      - 中文版：每次开机都真合成一遍（force=True）—— 新起的 GPT-SoVITS 进程第一句
+        ~15s（cuDNN 自动调优 + 参考音频特征提取），必须真跑一次才垫得掉；顺带刷新存档
+      - 日文版：存过就直接复用（省 ~3.5s），第一次开机 / 文件被删时才合成
+    返回本次预热耗时（秒）；已预热过 / 失败 → None。
     """
     if _WARMED:
         return None
-    text = (app_config.TTS_WARMUP_TEXT or "").strip()
-    if not text:
-        return None
     _mark_warmed()  # 先占位：并发时只预热一次
     t0 = time.monotonic()
-    wav = synthesize(text, "zh", use_cache=False)
-    cost = time.monotonic() - t0
-    if wav is None:
+    if ensure_greeting_audio("zh", force=True) is None:
         _log("[TTS] 预热失败：服务可能没起来（不影响文字回复，首句朗读会慢一点）")
         return None
-    return cost
+    if ensure_greeting_audio("ja") is None:
+        _log("[TTS] 日文问候音频生成失败（中文版已就绪，不影响使用）")
+    return time.monotonic() - t0
 
 
 def play_audio(file_path: str):
@@ -363,12 +409,12 @@ def clear_history_audio():
     all_files = os.listdir(OUTPUT_DIR)
     for fname in all_files:
         full_path = os.path.join(OUTPUT_DIR, fname)
-        # 跳过缓存文件夹，永久音频不删除
-        if os.path.isdir(full_path) and fname == "cache":
+        # 跳过子目录：cache（合成缓存）和 permanent（固定问候音频）都永久保留，不删
+        if os.path.isdir(full_path) and fname in ("cache", "permanent"):
             continue
         if os.path.isfile(full_path) and full_path.endswith(".wav"):
             try:
                 os.remove(full_path)
             except Exception as err:
                 _log(f"[TTS清理临时音频失败 {fname}: {err}")
-    _log("[TTS启动清理：临时音频已删除，持久缓存保留")
+    _log("[TTS启动清理：临时音频已删除，持久缓存与固定问候音频保留")

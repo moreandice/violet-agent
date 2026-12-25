@@ -114,40 +114,89 @@ def tts_mod(monkeypatch, tmp_path):
     import core.tts as tts
 
     (tmp_path / "cache").mkdir()
+    (tmp_path / "permanent").mkdir()
     monkeypatch.setattr(tts, "OUTPUT_DIR", str(tmp_path))
     monkeypatch.setattr(tts, "CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setattr(tts, "PERMANENT_DIR", str(tmp_path / "permanent"))
     monkeypatch.setattr(tts, "_WARMED", False)
     return tts
 
 
-def test_warm_up_synthesizes_one_sentence_without_cache(tts_mod, monkeypatch):
-    monkeypatch.setattr(app_config, "TTS_WARMUP_TEXT", "你好，我在。")
-    calls = []
+def _fake_synth(tmp_path, calls):
+    """假 synthesize：把假 wav 字节写进临时目录并返回路径（ensure_greeting_audio 会去读它）。"""
 
-    def fake_synth(text, lang, use_cache=True):
+    def fake(text, lang, use_cache=True):
         calls.append((text, lang, use_cache))
-        return "fake.wav"
+        out = tmp_path / f"fake_{lang}_{len(calls)}.wav"
+        out.write_bytes(b"RIFF" + text.encode("utf-8"))
+        return str(out)
 
-    monkeypatch.setattr(tts_mod, "synthesize", fake_synth)
+    return fake
+
+
+def test_warm_up_generates_fixed_greeting_zh_and_ja_permanently(tts_mod, tmp_path, monkeypatch):
+    """就绪后预热的第一句固定为「客人您好，有什么可以帮助您？」：中/日两版都真合成并永久落盘。"""
+    calls = []
+    monkeypatch.setattr(tts_mod, "synthesize", _fake_synth(tmp_path, calls))
+
     cost = tts_mod.warm_up()
     assert isinstance(cost, float) and cost >= 0.0
-    assert calls == [("你好，我在。", "zh", False)]  # 必须绕过缓存，否则垫不掉 GPU 首句
-    assert tts_mod.warm_up() is None  # 只预热一次
-    assert len(calls) == 1
+    assert calls == [
+        ("客人您好，有什么可以帮助您？", "zh", False),          # 必须绕过缓存，否则垫不掉 GPU 首句
+        ("お客様、こんにちは。どのようなご用件でしょうか？", "ja", False),
+    ]
+    zh = tmp_path / "permanent" / "greeting_zh.wav"
+    ja = tmp_path / "permanent" / "greeting_ja.wav"
+    assert zh.is_file() and zh.read_bytes().startswith(b"RIFF")
+    assert ja.is_file() and ja.read_bytes().startswith(b"RIFF")
+    assert tts_mod.warm_up() is None   # 只预热一次
+    assert len(calls) == 2
 
 
-def test_warm_up_can_be_disabled_by_empty_text(tts_mod, monkeypatch):
-    monkeypatch.setattr(app_config, "TTS_WARMUP_TEXT", "   ")
+def test_warm_up_reuses_saved_ja_greeting_on_next_boot(tts_mod, tmp_path, monkeypatch):
+    """日文问候存过就复用（省一次 ~3.5s 合成）；中文版每次都真合成一遍来垫 GPU 首句开销。"""
+    ja = tmp_path / "permanent" / "greeting_ja.wav"
+    ja.write_bytes(b"RIFF-saved-ja")
     calls = []
-    monkeypatch.setattr(tts_mod, "synthesize", lambda *a, **k: calls.append(1) or "x.wav")
-    assert tts_mod.warm_up() is None
+    monkeypatch.setattr(tts_mod, "synthesize", _fake_synth(tmp_path, calls))
+
+    assert tts_mod.warm_up() is not None
+    assert calls == [("客人您好，有什么可以帮助您？", "zh", False)]
+    assert ja.read_bytes() == b"RIFF-saved-ja"   # 存档原样保留
+
+
+def test_ensure_greeting_audio_skips_synthesis_when_already_saved(tts_mod, tmp_path, monkeypatch):
+    saved = tmp_path / "permanent" / "greeting_zh.wav"
+    saved.write_bytes(b"RIFF-saved")
+    calls = []
+    monkeypatch.setattr(tts_mod, "synthesize", _fake_synth(tmp_path, calls))
+
+    assert tts_mod.ensure_greeting_audio("zh") == str(saved)
     assert calls == []
 
 
+def test_ensure_greeting_audio_unknown_lang_returns_none(tts_mod):
+    assert tts_mod.ensure_greeting_audio("en") is None
+
+
 def test_warm_up_failure_is_quiet(tts_mod, monkeypatch):
-    monkeypatch.setattr(app_config, "TTS_WARMUP_TEXT", "你好")
     monkeypatch.setattr(tts_mod, "synthesize", lambda *a, **k: None)
     assert tts_mod.warm_up() is None
+
+
+def test_clear_history_audio_keeps_permanent_greeting_and_cache(tts_mod, tmp_path):
+    """开机清理只删根目录下的临时 wav：permanent/（固定问候）和 cache/ 都不动。"""
+    (tmp_path / "tmp_x.wav").write_bytes(b"x")
+    (tmp_path / "permanent" / "greeting_zh.wav").write_bytes(b"keep")
+    (tmp_path / "permanent" / "greeting_ja.wav").write_bytes(b"keep")
+    (tmp_path / "cache" / "abc.wav").write_bytes(b"keep2")
+
+    tts_mod.clear_history_audio()
+
+    assert not (tmp_path / "tmp_x.wav").exists()
+    assert (tmp_path / "permanent" / "greeting_zh.wav").read_bytes() == b"keep"
+    assert (tmp_path / "permanent" / "greeting_ja.wav").read_bytes() == b"keep"
+    assert (tmp_path / "cache" / "abc.wav").read_bytes() == b"keep2"
 
 
 def test_synthesize_waits_for_boot_then_retries(tts_mod, monkeypatch):

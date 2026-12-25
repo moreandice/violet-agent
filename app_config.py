@@ -85,8 +85,6 @@ TTS_API_URL = (
 ).rstrip("/")
 # 冷启动预算：GPT-SoVITS 从拉起 → 端口可应答实测 ~34s；超过这么多秒还没就绪就不再等
 TTS_READY_TIMEOUT = _number("TTS_READY_TIMEOUT", 120.0)
-# 就绪后先合成一句"垫掉"首次合成的固定开销（实测首句 ~15s → 之后 ~3.5s）；留空 = 不预热
-TTS_WARMUP_TEXT = _text("TTS_WARMUP_TEXT", "你好，我在。")
 LOG_LEVEL = _text("LOG_LEVEL", "INFO") or "INFO"
 
 # ===== 大模型（第 0 周用来确认"模型能通"；第 2 周起由 llm/client.py 的 LLMClient.from_config() 读取）=====

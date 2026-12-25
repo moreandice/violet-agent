@@ -19,7 +19,7 @@
   base64 体积明显变小、首字延迟也下降，小字仍够看（``SCREENSHOT_MAX_WIDTH`` 可调）。
 - **为什么不引入 Pillow**：解码 / 缩放 / 重新编码 PNG 全用 PyQt6 的 ``QImage``（项目本来就依赖 Qt）；
   ``QImage`` 不依赖 QApplication，可以在工具自己的线程（ThreadPoolExecutor）里跑。
-- **视觉模型单独配**：``VISION_MODEL_NAME``（如 qwen-vl-plus / qwen-vl-max），key / url 缺省沿用文本模型；
+- **视觉模型单独配**：``VISION_MODEL_NAME``（如 qwen3-vl-plus / qwen-vl-plus），key / url 缺省沿用文本模型；
   没配就抛 ``LLMConfigError``，由工具层转成一句「怎么配」的 ok=False，而不是让整个程序起不来。
 - **感知与决策解耦**：视觉模型只负责「看图 → 文字观察」，ReAct 循环保持纯文本协议。
   好处：换 VL 模型不影响循环；不要求 VL 模型支持 function calling；trace / 评测里留下的是可读的文本。
@@ -81,7 +81,7 @@ def vision_client_from_config(**overrides: Any) -> LLMClient:
     model = str(app_config.VISION_MODEL_NAME or "").strip()
     if not model:
         raise LLMConfigError(
-            "VISION_MODEL_NAME 未配置：请在 config.env 里填视觉模型名（如 qwen-vl-plus / qwen-vl-max），"
+            "VISION_MODEL_NAME 未配置：请在 config.env 里填视觉模型名（如 qwen3-vl-plus / qwen-vl-plus），"
             "key / API_URL 不填则沿用文本模型的配置。"
         )
     settings: dict[str, Any] = {
