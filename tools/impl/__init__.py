@@ -3,8 +3,10 @@
 已实现：
     web.py        get_weather / hot_news / market_quote（L1，包 crawler 的三个老函数）
     files.py      list_dir / read_file / search_files（L1）、write_file（L3，需确认）
-                  —— 全部限制在 app_config.WORKSPACE_DIR（工作区沙箱）内
-    documents.py  document_writer（L3，需确认）：模板法生成 Word 周报（.docx）/ Excel 待办清单（.xlsx）
+                  —— 全部限制在 app_config.WORKSPACE_DIR（工作区沙箱）内；read_file 除文本外
+                     还支持 .docx / .xlsx（按后缀分派，python-docx / openpyxl 惰性导入）
+    documents.py  document_writer（L3，需确认）：模板法生成 Word 周报 / 书信 / 文案（.docx）、
+                  Excel 待办清单（.xlsx）
     clipboard.py  clipboard_reader（L1）、clipboard_writer（L2，执行前告知）
                   —— Win32 ctypes 实现，后端可注入；不引入额外依赖
     vision.py     describe_image（L1）：用视觉模型直读一张截图 / 图片 → 文字描述
@@ -41,7 +43,7 @@ def build_registry():
         ReadFileTool(),
         SearchFilesTool(),
         WriteFileTool(),
-        # 文档生成（L3：模板法写 docx / xlsx）
+        # 文档生成（L3：模板法写 docx：weekly_report / letter / copywriting；xlsx：todo_list）
         DocumentWriterTool(),
         # 剪贴板（L1 读 / L2 可撤销写）
         ClipboardReaderTool(),

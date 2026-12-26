@@ -53,7 +53,7 @@ agent-assistant/
 │   ├── llm_api.py          第 0 周保底版模型调用            ← 第 2 周被 llm/client.py 取代
 │   ├── tts.py              GPT-SoVITS + m2m100 中日翻译（m2m100 惰性加载，import 不再卡 19s）
 │   ├── tts_service.py      TTS 服务就绪探测 / 冷启动窗口（只依赖 requests，毫秒级 import） ← 新增
-│   └── tts_summary.py      摘要播报：去 markdown → 整句截断（≤2 句 / ≤100 字） ← 新增（M4-3）
+│   └── tts_summary.py      口播稿：去 markdown → 口播句 → 短回答全念 / 长回答首句+尾句+提示；标题不占预算 + 点名朗读走全文（10.14 / 10.15） ← 新增（M4-3）
 │
 ├── ui/
 │   ├── mascot_window.py    桌面立绘：拖拽 / 状态切换 / 天气联动
@@ -191,6 +191,18 @@ Windows 上 `os.replace` 覆盖会 PermissionError）。**建完窗口就播**�
 `speak()` 在全部音频合成好、马上开播时回调 `on_play`（后台线程 → `play_started` 信号排队回主线程 → 打字机 +
 立绘切「说话」）；合成期间记录窗先打印「正在合成语音：N 句 / M 字（约 X 秒后出声）…」；
 合成失败 / 没有有效句子 / 抛异常时不调 `on_play`，由 `on_audio_finish` 兜底显示文字；**新问题一来就打断**：正在念的那段立刻静音、队列里的旧回复作废，只念最新这条（10.13）—— 被顶掉的那条仍会调 `on_audio_finish`，所以它的文字照样打出来。
+
+**周报「读两句就停 / 分段后段不读」（10.14 已修）**：`summarize_for_tts` 的默认预算是 2 句 / 100 字，旧版断句把
+「每个非空行」都算一个候选句 → 周报的 `# 标题` + `## 一、本周完成` 两行就把预算吃光、正文一句没念。现在
+标题 / 整行加粗 / 短小节名是「下一句的前缀」（贴到下一句前面、不占句数，序号 `一、` 剥掉）；另外**用户点名
+「朗读 / 读一下 / 念一遍」→ 走全文通道**（`full_text_for_tts`，去 markdown 后整篇念完、不摘要；代价是合成久一点，
+是用户自己点的）。
+
+**默认口播稿改成方案②（10.15）**：`summarize_for_tts` 现在是两档规则 —— **短回答**（口播句 ≤ 2 或 总字数 ≤ 100）**整篇全念**；
+**长回答**只念「**首句 + 尾句** + 中间内容请查看回复区。」，尾句优先取带小节标签的句子（周报里就是「下周计划，…」）。
+仍是规则抽取（0 token / 0 延迟、只在整句边界切）。另外 `read_file` 现在也能读 `.docx` / `.xlsx`（python-docx / openpyxl 惰性导入，
+20 MB 上限，PDF / PPT 给「先转成 docx / txt」的提示），`document_writer` 新增 `letter`（书信）/ `copywriting`（文案）模板。
+详见 `docs/开发指导书-修订版.md` 10.15。
 
 **退出时关了什么（输入 `退出` / 关窗）**：
 - 进程内：`ChatWindow.closeEvent` → 热键线程 `hotkey.stop()`（`PostThreadMessageW(WM_QUIT)` 让 `GetMessageW` 返回 → 注销热键后退出）

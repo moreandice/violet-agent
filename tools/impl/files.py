@@ -8,8 +8,13 @@
    只靠「提示词里叫模型别乱来」不叫安全边界。
 
 2. **读要有上限，写要留后路**：
-   - list_dir 最多列 200 项，read_file 单文件 2 MB、默认 120 行、约 6000 字；
-     超了就「截断 + 告诉模型怎么接着读（start_line=…）」，而不是把上下文撑爆；
+   - list_dir 最多列 200 项，read_file 文本单文件 2 MB（.docx / .xlsx 放宽到 20 MB）、
+     默认 120 行、约 6000 字；超了就「截断 + 告诉模型怎么接着读（start_line=…）」，
+     而不是把上下文撑爆；
+   - read_file 按**后缀分派**（10.15）：文本走「解码 → 按行编号」；`.docx` 用 python-docx 按正文
+     顺序取「段落一行 / 表格一行（单元格用 ` | ` 拼）」；`.xlsx` 用 openpyxl 每个工作表逐行取；
+     解析库**惰性导入**（没装 → 可读的 ok=False，不是 import 期炸）；PDF / PPT 等暂不支持，
+     直接告诉模型「先转成 docx / txt」；
    - write_file 默认 mode="create"（文件已存在就失败），追加用 append、覆盖用 overwrite，
      不默认覆盖别人的文件；单次最多 10 万字符。
 
@@ -23,6 +28,7 @@ write_file 的 permission 是 L3：``BaseTool.requires_confirmation`` 会自动�
 
 from __future__ import annotations
 
+import io
 import os
 from pathlib import Path
 from typing import Any, Literal
@@ -40,6 +46,15 @@ _MAX_WRITE_CHARS = 100_000             # write_file 单次最多写多少字符
 _MAX_SCAN_FILES = 1000                 # search_files 最多扫描多少个文件
 _MAX_SEARCH_BYTES = 512 * 1024         # search_files 超过这么大的文件跳过
 _BINARY_SNIFF = 4096                   # 取前 4 KB 判断是不是二进制（含 NUL 字节）
+_MAX_OFFICE_BYTES = 20 * 1024 * 1024   # .docx / .xlsx 是 zip 包，原文件上限放宽到 20 MB
+_OFFICE_SUFFIXES = (".docx", ".xlsx")  # read_file 能解析的 Office 文档后缀
+# 能识别出「是什么格式」但暂时读不了的二进制：给一句「先转成 docx / txt」而不是干巴巴的「二进制」
+_UNSUPPORTED_BINARY_HINT = {
+    ".pdf": "PDF",
+    ".pptx": "PowerPoint 文件（.pptx）",
+    ".doc": "旧版 Word 文件（.doc）",
+    ".xls": "旧版 Excel 文件（.xls）",
+}
 
 
 class _PathError(Exception):
@@ -103,6 +118,59 @@ def _decode_text(data: bytes) -> str:
         return data.decode("utf-8-sig")
     except UnicodeDecodeError:
         return data.decode("gb18030")
+
+
+def _docx_lines(data: bytes) -> list[str]:
+    """把 .docx 的字节解析成「一行 = 一段 / 表格一行」的纯文本，按正文顺序输出。
+
+    为什么不是只看 ``doc.paragraphs``：段落和表格在 OOXML 里是 ``<w:body>`` 下并列的两种子元素，
+    分开拿会把表格全甩到文末、丢掉原来的阅读顺序；这里沿 body 的子元素顺序走，
+    遇到 ``<w:p>`` 取段落文字、遇到 ``<w:tbl>`` 把每行单元格用 `` | `` 拼成一行。
+    标题样式（Heading 1 等）不特殊处理 —— 读出来只要「文字在、顺序对」，样式不影响理解。
+    第三方库 python-docx 在函数里惰性导入：没装时抛 ImportError，由 run() 转成可读的 ok=False。
+    """
+    from docx import Document
+    from docx.table import Table
+    from docx.text.paragraph import Paragraph
+
+    doc = Document(io.BytesIO(data))
+    lines: list[str] = []
+    for child in doc.element.body.iterchildren():
+        tag = child.tag.rsplit("}", 1)[-1]          # {..}p / {..}tbl / {..}sectPr
+        if tag == "p":
+            text = Paragraph(child, doc).text.strip()
+            if text:
+                lines.append(text)
+        elif tag == "tbl":
+            for row in Table(child, doc).rows:
+                cells = [" ".join(cell.text.split()) for cell in row.cells]  # 单元格内换行压成空格
+                if any(cells):
+                    lines.append(" | ".join(cells))
+    return lines
+
+
+def _xlsx_lines(data: bytes) -> list[str]:
+    """把 .xlsx 的字节解析成逐行文本：每个工作表先来一行 ``[Sheet: 名称]``，行内单元格用 `` | `` 拼。
+
+    ``read_only=True``：只读流式打开，大表不整本进内存；``data_only=True``：取公式的缓存结果
+    （公式本身对「读内容」没意义）。末尾的空单元格剪掉，整行为空则跳过；``wb.close()`` 放 finally。
+    """
+    from openpyxl import load_workbook
+
+    wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+    lines: list[str] = []
+    try:
+        for ws in wb.worksheets:
+            lines.append(f"[Sheet: {ws.title}]")
+            for row in ws.iter_rows(values_only=True):
+                cells = ["" if value is None else str(value).strip() for value in row]
+                while cells and not cells[-1]:
+                    cells.pop()
+                if any(cells):
+                    lines.append(" | ".join(cells))
+    finally:
+        wb.close()
+    return lines
 
 
 class _WorkspaceTool(BaseTool):
@@ -222,11 +290,13 @@ class ReadFileArgs(BaseModel):
 class ReadFileTool(_WorkspaceTool):
     name = "read_file"
     description = (
-        "读取工作区中一个文本文件的指定行范围，每行带行号返回。"
-        "当需要查看某个文件的具体内容（笔记、配置、代码、清单）时使用。"
-        "限制：只能读工作区内的文本文件（UTF-8 或 GBK），单个文件最大 2 MB；"
+        "读取工作区中一个文件的指定行范围，每行带行号返回。"
+        "支持纯文本（.txt / .md / .py / .json 等，UTF-8 或 GBK）和 Office 文档："
+        ".docx 按正文顺序读段落与表格行，.xlsx 按工作表逐行读单元格。"
+        "当需要查看某个文件的具体内容（笔记、配置、代码、清单，或用户放进工作区的 Word / Excel 文档）时使用。"
+        "限制：只能读工作区内的文件；文本最大 2 MB，.docx / .xlsx 最大 20 MB；"
         "默认最多返回 120 行，文件更长时会提示用 start_line 接着读；"
-        "图片 / Word / PDF 等二进制文件读不了。"
+        "图片 / PDF / PPT 等暂不支持，可先转成 .docx / .txt。"
     )
     args_schema = ReadFileArgs
 
@@ -249,11 +319,13 @@ class ReadFileTool(_WorkspaceTool):
             size = target.stat().st_size
         except OSError as err:
             return ToolResult(False, error=f"访问 {path!r} 失败：{err}")
-        if size > _MAX_READ_BYTES:
+        suffix = target.suffix.lower()
+        size_limit = _MAX_OFFICE_BYTES if suffix in _OFFICE_SUFFIXES else _MAX_READ_BYTES
+        if size > size_limit:
             return ToolResult(
                 False,
                 error=(
-                    f"文件过大（{size:,} 字节，上限 {_MAX_READ_BYTES // 1048576} MB），"
+                    f"文件过大（{size:,} 字节，上限 {size_limit // 1048576} MB），"
                     "read_file 不读这么大的文件；可先用 search_files 定位需要的片段。"
                 ),
             )
@@ -261,18 +333,54 @@ class ReadFileTool(_WorkspaceTool):
             data = target.read_bytes()
         except OSError as err:
             return ToolResult(False, error=f"读取 {path!r} 失败：{err}")
-        if b"\x00" in data[:_BINARY_SNIFF]:
-            return ToolResult(
-                False, error=f"{path!r} 看起来是二进制文件（含 NUL 字节），read_file 只能读文本。"
-            )
-        try:
-            text = _decode_text(data)
-        except UnicodeDecodeError:
-            return ToolResult(
-                False, error=f"{path!r} 不是 UTF-8 / GBK 文本，无法按文本读取。"
-            )
 
-        lines = text.splitlines()
+        if suffix in _OFFICE_SUFFIXES:
+            # 按后缀分派到对应的解析函数；解析库惰性导入 —— 没装时给「怎么装」，而不是崩
+            lines = None
+            try:
+                lines = _docx_lines(data) if suffix == ".docx" else _xlsx_lines(data)
+            except ImportError as err:
+                package = "python-docx" if suffix == ".docx" else "openpyxl"
+                return ToolResult(
+                    False,
+                    error=(
+                        f"读取 {suffix} 文件需要第三方库 {package}，当前环境未安装（{err}）。"
+                        f"请先安装 {package} 后重试；或把内容另存为 .txt 再读。"
+                    ),
+                )
+            except Exception as err:  # 不是合法 zip / 缺 document.xml / 文件损坏：给可读错误，不让异常炸循环
+                return ToolResult(
+                    False,
+                    error=(
+                        f"解析 {path!r} 失败：它可能不是有效的 {suffix} 文件或已损坏"
+                        f"（{type(err).__name__}: {err}）。"
+                    ),
+                )
+        else:
+            if b"\x00" in data[:_BINARY_SNIFF]:
+                hint = _UNSUPPORTED_BINARY_HINT.get(suffix)
+                if hint:
+                    return ToolResult(
+                        False,
+                        error=(
+                            f"read_file 暂不支持直接读取 {hint}：{path!r}。"
+                            "可先把它转成 .docx / .txt，或把要读的文字复制到工作区的文本文件里再读。"
+                        ),
+                    )
+                return ToolResult(
+                    False,
+                    error=(
+                        f"{path!r} 看起来是二进制文件（含 NUL 字节），"
+                        "read_file 只能读文本或 .docx / .xlsx。"
+                    ),
+                )
+            try:
+                text = _decode_text(data)
+            except UnicodeDecodeError:
+                return ToolResult(
+                    False, error=f"{path!r} 不是 UTF-8 / GBK 文本，无法按文本读取。"
+                )
+            lines = text.splitlines()
         total = len(lines)
         label = _label(root, target)
         if total == 0:

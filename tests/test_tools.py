@@ -12,6 +12,7 @@ r"""工具层回归测试（离线、可重复）。
 from __future__ import annotations
 
 import json
+import sys
 import threading
 import time
 
@@ -386,6 +387,131 @@ def test_read_file_rejects_symlink_escape_when_supported(root, tmp_path):
     assert not res.ok
     assert "越出工作区边界" in res.error
     assert "top secret" not in res.output
+
+
+# ------------------------------------------------- 10.15：read_file 读 .docx / .xlsx
+
+
+def _make_docx(path):
+    """造一份「标题 + 段落 + 表格（夹在两段之间）+ 段落」的 docx。"""
+    docx = pytest.importorskip("docx")
+    doc = docx.Document()
+    doc.add_heading("项目周报", level=1)
+    doc.add_paragraph("本周完成了三件事。")
+    table = doc.add_table(rows=2, cols=2)
+    table.cell(0, 0).text = "任务"
+    table.cell(0, 1).text = "状态"
+    table.cell(1, 0).text = "写周报"
+    table.cell(1, 1).text = "完成"
+    doc.add_paragraph("下周继续推进。")
+    doc.save(path)
+
+
+def test_read_file_reads_docx_paragraphs_and_tables_in_order(root):
+    pytest.importorskip("docx")
+    _make_docx(root / "report.docx")
+
+    res = ReadFileTool(root).safe_run({"path": "report.docx"})
+    assert res.ok, res.error
+    assert "共 5 行" in res.output
+    assert "   1| 项目周报" in res.output
+    assert "   3| 任务 | 状态" in res.output          # 表格行：单元格用 " | " 拼
+    # 段落与表格按正文顺序出现：表格夹在第 2 段与第 3 段之间，不是被甩到文末
+    out = res.output
+    assert (
+        out.index("项目周报")
+        < out.index("本周完成了三件事。")
+        < out.index("任务 | 状态")
+        < out.index("写周报 | 完成")
+        < out.index("下周继续推进。")
+    )
+
+
+def test_read_file_docx_supports_start_line_paging(root):
+    pytest.importorskip("docx")
+    _make_docx(root / "report.docx")
+
+    res = ReadFileTool(root).safe_run({"path": "report.docx", "start_line": 2, "max_lines": 2})
+    assert res.ok, res.error
+    assert "共 5 行" in res.output and "第 2-3 行" in res.output
+    assert "   2| 本周完成了三件事。" in res.output
+    assert "项目周报" not in res.output
+    assert "start_line=4" in res.output
+
+
+def test_read_file_reads_xlsx_sheets_row_by_row(root):
+    openpyxl = pytest.importorskip("openpyxl")
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "待办"
+    ws.append(["序号", "事项", "负责人"])
+    ws.append([1, "写周报", "张三"])
+    other = wb.create_sheet("备注")
+    other.append(["注意", None, "月底前完成"])
+    wb.save(root / "todo.xlsx")
+
+    res = ReadFileTool(root).safe_run({"path": "todo.xlsx"})
+    assert res.ok, res.error
+    assert "共 5 行" in res.output
+    assert "   2| 序号 | 事项 | 负责人" in res.output
+    out = res.output
+    assert (
+        out.index("[Sheet: 待办]")
+        < out.index("序号 | 事项 | 负责人")
+        < out.index("1 | 写周报 | 张三")
+        < out.index("[Sheet: 备注]")
+        < out.index("注意 |  | 月底前完成")
+    )
+
+
+def test_read_file_office_missing_library_is_actionable(root, monkeypatch):
+    pytest.importorskip("docx")
+    _make_docx(root / "report.docx")
+    monkeypatch.setitem(sys.modules, "docx", None)   # 模拟没装 python-docx
+    res = ReadFileTool(root).safe_run({"path": "report.docx"})
+    assert not res.ok
+    assert "python-docx" in res.error and ".docx" in res.error
+
+    openpyxl = pytest.importorskip("openpyxl")
+    wb = openpyxl.Workbook()
+    wb.active.append(["a"])
+    wb.save(root / "t.xlsx")
+    monkeypatch.setitem(sys.modules, "openpyxl", None)
+    res = ReadFileTool(root).safe_run({"path": "t.xlsx"})
+    assert not res.ok
+    assert "openpyxl" in res.error
+
+
+def test_read_file_corrupt_office_file_gives_readable_error(root):
+    (root / "fake.docx").write_bytes(b"this is not a zip")
+    (root / "fake.xlsx").write_bytes(b"this is not a zip either")
+    tool = ReadFileTool(root)
+
+    res = tool.safe_run({"path": "fake.docx"})
+    assert not res.ok
+    assert "解析" in res.error and ".docx" in res.error
+
+    res = tool.safe_run({"path": "fake.xlsx"})
+    assert not res.ok
+    assert "解析" in res.error and ".xlsx" in res.error
+
+
+def test_read_file_binary_unsupported_formats_give_conversion_hint(root):
+    (root / "a.pdf").write_bytes(b"%PDF-1.4\x00\x01binary")
+    (root / "b.pptx").write_bytes(b"PK\x03\x04\x00\x00binary")
+    (root / "bin.dat").write_bytes(b"abc\x00def")
+    tool = ReadFileTool(root)
+
+    res = tool.safe_run({"path": "a.pdf"})
+    assert not res.ok
+    assert "暂不支持" in res.error and "PDF" in res.error and ".docx" in res.error
+
+    res = tool.safe_run({"path": "b.pptx"})
+    assert not res.ok and "PowerPoint" in res.error
+
+    # 不认识的二进制扩展名仍是「二进制文件」那条老提示
+    res = tool.safe_run({"path": "bin.dat"})
+    assert not res.ok and "二进制" in res.error
 
 
 # ------------------------------------------------------------ files: search_files

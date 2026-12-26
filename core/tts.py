@@ -38,7 +38,11 @@ from dotenv import load_dotenv
 from functools import lru_cache
 
 from core import tts_service
-from core.tts_summary import summarize_for_tts  # 摘要播报（纯文本工具，独立模块）
+from core.tts_summary import (  # 口播稿纯函数（纯文本工具，独立模块）
+    full_text_for_tts,
+    is_read_aloud_request,
+    summarize_for_tts,
+)
 
 TTS_SESSION = requests.Session()
 MODEL_NAME = "facebook/m2m100_418M"

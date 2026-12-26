@@ -6,8 +6,9 @@ r"""工具层（第 1 周开始写）。
     impl/web.py    get_weather / hot_news / market_quote（适配器：把 crawler 的三个老函数
                    包成 BaseTool；crawler 失败时返回的中文话术/HTML 错误页会转成 ok=False）
     impl/files.py  list_dir / read_file / search_files（L1）、write_file（L3，自动需确认）
-                   —— 路径沙箱：只能访问 app_config.WORKSPACE_DIR（项目下 workspace/）
-    impl/documents.py  document_writer（L3，自动需确认）：模板法生成 Word 周报（.docx）/
+                   —— 路径沙箱：只能访问 app_config.WORKSPACE_DIR（项目下 workspace/）；
+                      read_file 支持 .txt/.md/.py 等文本以及 .docx / .xlsx（惰性导入解析库）
+    impl/documents.py  document_writer（L3，自动需确认）：模板法生成 Word 周报 / 书信 / 文案（.docx）、
                    Excel 待办清单（.xlsx）；python-docx / openpyxl 惰性导入，缺库时返回 ok=False
     impl.clipboard.py  clipboard_reader（L1）/ clipboard_writer（L2，执行前告知）
                    —— Win32 ctypes 直接读写剪贴板纯文本，后端可注入

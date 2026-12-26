@@ -10,8 +10,9 @@
       ├─ 第 2 回合  ScriptedLLM 要求调 document_writer（L3）
       │             → Guard 放行 → confirm 回调确认 → python-docx 原子写盘
       │             → ToolResult.artifacts → Step.artifacts → on_step(step.to_dict())
-      └─ 第 3 回合  ScriptedLLM 给出长回复
-                    → answer 保留全文；summarize_for_tts() 整句截断（默认 ≤2 句 / ≤100 字）给 TTS
+      └─ 第 3 回合  ScriptedLLM 给出最终回复
+                    → answer 保留全文；summarize_for_tts() 产出 TTS 口播稿（10.15 方案②：
+                      短回答全念；长回答首句 + 尾句 + 中间内容请查看回复区）
 
 真正跑的代码：AgentLoop、Guard、ToolRegistry、DescribeImageTool、DocumentWriterTool、
 Step / AgentResult、summarize_for_tts。
@@ -201,17 +202,13 @@ def test_m4_demo_chain_screenshot_to_docx_with_confirm_and_artifact(tmp_path):
     ]
     assert final_tool_ids == ["call_0_1", "call_1_1"]
 
-    # 9) 口播稿：界面拿全文，TTS 拿的是「整句截断」的摘要（默认 ≤2 句 / ≤100 字，绝不切半句）。
-    #    这条回答 4 句 79 字：默认预算只念前两句（50 字，约 10 秒语音），
-    #    后两句仍在回复区全文里；旧版砍到 80 字会把它切成 `…` 残句。
+    # 9) 口播稿（10.15 方案②）：短回答全念。这条回答 4 句 79 字 ≤ 100 字，
+    #    属于「短回答」→ 摘要就是全文，一句不丢；界面拿到的同样是全文。
+    #    只有长回答才会走「首句 + 尾句 + 中间内容请查看回复区。」的抽取式摘要。
     spoken = summarize_for_tts(result.answer)
-    assert spoken == (
-        "已根据截图生成排障记录《排障记录.docx》。"
-        "原因是缺少 requests 依赖，在虚拟环境里安装后重启即可。"
-    )
-    assert result.answer.startswith(spoken) and result.answer != spoken  # answer 仍是全文
-    assert len(spoken) <= 100 and spoken.endswith("。") and not spoken.endswith("…")
-    assert "详细步骤" not in spoken and "详细步骤" in result.answer  # 第 3 句整句不念
+    assert len(result.answer) <= 100  # 前提：这条确实是短回答
+    assert spoken == result.answer  # 短回答：TTS 与回复区一字不差
+    assert not spoken.endswith("…")
 
 
 def test_m4_demo_chain_l3_reject_writes_nothing_and_tells_model(tmp_path):

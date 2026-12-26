@@ -1,4 +1,4 @@
-"""文档生成工具 document_writer：模板法生成 Word 周报 / Excel 待办清单（L3，需确认）。
+"""文档生成工具 document_writer：模板法生成 Word 周报 / 书信 / 文案 与 Excel 待办清单（L3，需确认）。
 
 为什么是「模板法」而不是让模型直接吐 docx 字节或自由排版（面试可讲）：
 
@@ -7,10 +7,20 @@
    同一模板每次生成长得一样，不会出现「这次字体 9 号、下次 14 号」。
 2. **可校验**：入参先过 pydantic（``DocumentWriterArgs``）——模板名、后缀、小节数、优先级取值
    都在调用前就拦住，错误信息直接回填给模型让它改参数重试。
-3. **可测试**：渲染函数只吃参数、吐 bytes（``_render_weekly_report`` / ``_render_todo_list``），
+3. **可测试**：渲染函数只吃参数、吐 bytes（``_render_sections_docx`` / ``_render_todo_list``），
    写盘统一走 ``os.replace`` 原子替换；单测打开产物逐段 / 逐格断言。
 
-两个模板：``weekly_report`` → .docx（python-docx）；``todo_list`` → .xlsx（openpyxl）。
+「版式」和「内容」解耦：文档类模板共用同一份入参结构 ``sections``（小节标题 + 若干条内容），
+要不要打项目符号、heading 能不能留空、空小节写不写「（暂无）」，由模板（kind）决定：
+
+- ``weekly_report`` → .docx：Heading 1 小节 + List Bullet 要点，空小节写「（暂无）」；
+- ``letter``        → .docx：书信（感谢信 / 求职信 / 情书…），heading 可留空，每条 bullet 是一段正文；
+- ``copywriting``   → .docx：文案（宣传文案 / 朋友圈文案 / 演讲稿…），heading 写版本或渠道，每条 bullet 是一条文案；
+- ``todo_list``     → .xlsx：待办清单（openpyxl，表头 / 优先级配色 / 冻结 / 筛选在 ``_render_todo_list``）。
+
+新增一种 Word 文档 = 加一个模板名 + 一处默认标题 / 文案 + 在 ``_render_sections_docx`` 里定版式，
+模型侧只是换个 template 字符串 —— 不用改循环、不用改工具协议（10.15 从「只会写周报」泛化）。
+
 第三方库都在 run() 里**惰性导入**：没装 python-docx 时整个项目照常启动、注册表照常构建，
 只有真去生成 Word 时才返回一句「需要安装 python-docx」的 ok=False，而不是 import 期直接炸。
 
@@ -35,10 +45,27 @@ from tools.impl.files import _PathError, _WorkspaceTool, _human_size, _label, _r
 
 # ------------------------------------------------------------ 常量
 
-_TEMPLATE_SUFFIX: dict[str, str] = {"weekly_report": ".docx", "todo_list": ".xlsx"}
+_TEMPLATE_SUFFIX: dict[str, str] = {
+    "weekly_report": ".docx",
+    "letter": ".docx",
+    "copywriting": ".docx",
+    "todo_list": ".xlsx",
+}
 
-_MAX_SECTIONS = 20                # 周报最多几个小节
-_MAX_BULLETS_PER_SECTION = 50     # 每个小节最多几条要点
+# Word 文档类模板（共用 _render_sections_docx）：默认标题 + 结果文案里的称呼 / 量词
+_DOCX_DEFAULT_TITLES: dict[str, str] = {
+    "weekly_report": "工作周报",
+    "letter": "书信",
+    "copywriting": "文案",
+}
+_DOCX_KIND_LABEL: dict[str, tuple[str, str]] = {
+    "weekly_report": ("Word 周报", "条要点"),
+    "letter": ("Word 书信", "段正文"),
+    "copywriting": ("Word 文案", "条内容"),
+}
+
+_MAX_SECTIONS = 20                # 最多几个小节
+_MAX_BULLETS_PER_SECTION = 50     # 每个小节最多几条内容
 _MAX_ITEMS = 200                  # 待办清单最多几条
 
 # Excel 待办清单的表头与列宽（列顺序即写入顺序）
@@ -52,17 +79,27 @@ _PRIORITY_COLORS = {"高": ("FFC7CE", "9C0006"), "中": ("FFEB9C", "9C6500"), "�
 
 
 class ReportSection(BaseModel):
-    """周报里的一个小节：小标题 + 若干条要点。"""
+    """周报 / 书信 / 文案 里的一个小节：小标题 + 若干条内容。
+
+    heading 不在这里卡 min_length：*书信* 允许小节没有标题（正文直接写），
+    「哪个模板必须有什么」统一交给 DocumentWriterArgs._check_template_fields 按模板校验。
+    """
 
     heading: str = Field(
-        min_length=1,
+        default="",
         max_length=60,
-        description="小节标题，如：本周完成 / 下周计划 / 问题与风险。",
+        description=(
+            "小节标题：周报写「本周完成 / 下周计划」，文案写版本或渠道（「朋友圈版 / 小红书版」）；"
+            "书信的 heading 可以留空（整封信一个正文小节时）。"
+        ),
     )
     bullets: list[str] = Field(
         default_factory=list,
         max_length=_MAX_BULLETS_PER_SECTION,
-        description="该小节下的要点，每条一句话；没有要点可留空（会写成“（暂无）”）。",
+        description=(
+            "该小节下的内容，每条一句：周报里是一条要点（空小节写“（暂无）”）；"
+            "书信里是一段正文（称呼 / 正文 / 落款各一条）；文案里是一条文案。"
+        ),
     )
 
 
@@ -81,36 +118,43 @@ class TodoItem(BaseModel):
 class DocumentWriterArgs(BaseModel):
     """document_writer 的入参。template 决定用哪个模板、哪些字段必填。"""
 
-    template: Literal["weekly_report", "todo_list"] = Field(
+    template: Literal["weekly_report", "letter", "copywriting", "todo_list"] = Field(
         description=(
-            "模板：weekly_report=Word 周报（生成 .docx，用 sections）；"
-            "todo_list=Excel 待办清单（生成 .xlsx，用 items）。"
+            "模板：weekly_report=Word 周报（.docx，用 sections）；"
+            "letter=Word 书信（.docx，感谢信 / 求职信 / 情书等，用 sections，heading 可留空）；"
+            "copywriting=Word 文案（.docx，宣传文案 / 朋友圈文案 / 演讲稿等，用 sections）；"
+            "todo_list=Excel 待办清单（.xlsx，用 items）。"
         )
     )
     path: str = Field(
         min_length=1,
         max_length=260,
         description=(
-            "相对工作区根的输出路径，后缀必须与模板一致：weekly_report 用 .docx，"
-            "todo_list 用 .xlsx。父目录不存在会自动创建。例：reports/周报-2026-12-24.docx"
+            "相对工作区根的输出路径，后缀必须与模板一致：weekly_report / letter / copywriting 用 .docx，"
+            "todo_list 用 .xlsx。父目录不存在会自动创建。例：reports/周报-2026-12-24.docx、letters/感谢信.docx"
         ),
     )
     title: str = Field(
         default="",
         max_length=80,
-        description="文档标题；留空用模板默认标题（工作周报 / 待办清单）。",
+        description="文档标题；留空用模板默认标题（工作周报 / 书信 / 文案 / 待办清单）。",
     )
     subtitle: str = Field(
         default="",
         max_length=120,
-        description="副标题或说明，如周报的“2026-12-14 ~ 2026-12-20 · 张三”；可留空。",
+        description=(
+            "副标题或说明，如周报的“2026-12-14 ~ 2026-12-20 · 张三”、"
+            "书信的“致王老师”、文案的“平台：朋友圈”；可留空。"
+        ),
     )
     sections: list[ReportSection] = Field(
         default_factory=list,
         max_length=_MAX_SECTIONS,
         description=(
-            "weekly_report 专用：正文小节列表，至少 1 个。"
-            '例：[{"heading": "本周完成", "bullets": ["完成 Agent 循环联调"]}]'
+            "weekly_report / letter / copywriting 共用：正文小节列表，至少 1 个。"
+            '周报例：[{"heading": "本周完成", "bullets": ["完成 Agent 循环联调"]}]；'
+            '书信例：[{"heading": "", "bullets": ["尊敬的王老师：", "……", "学生：张三"]}]；'
+            '文案例：[{"heading": "朋友圈版", "bullets": ["一杯热咖啡，暖你一整个冬天。"]}]'
         ),
     )
     items: list[TodoItem] = Field(
@@ -128,17 +172,14 @@ class DocumentWriterArgs(BaseModel):
 
     @model_validator(mode="after")
     def _check_template_fields(self) -> "DocumentWriterArgs":
-        """按模板检查必填内容：周报要有 sections，待办要有 items，且不能是空白串。"""
-        if self.template == "weekly_report":
-            if not self.sections:
-                raise ValueError(
-                    "template='weekly_report' 需要至少 1 个 section，"
-                    '例如 [{"heading": "本周完成", "bullets": ["…"]}]。'
-                )
-            for index, section in enumerate(self.sections, 1):
-                if not section.heading.strip():
-                    raise ValueError(f"第 {index} 个 section 的 heading 是空白，请写一个小节标题。")
-        else:
+        """按模板检查必填内容（错误信息直接回填给模型，让它改参数重试）。
+
+        - weekly_report：sections 至少 1 个；每节 heading 必填，bullets 可空（渲染成「（暂无）」）；
+        - letter：sections 至少 1 个；heading 可留空，但每节至少要有一段正文（bullets 非空）；
+        - copywriting：sections 至少 1 个；每节 heading 必填（版本 / 渠道），且至少有一条内容；
+        - todo_list：items 至少 1 条；每条 task 非空白。
+        """
+        if self.template == "todo_list":
             if not self.items:
                 raise ValueError(
                     "template='todo_list' 需要至少 1 条 item，"
@@ -147,6 +188,26 @@ class DocumentWriterArgs(BaseModel):
             for index, item in enumerate(self.items, 1):
                 if not item.task.strip():
                     raise ValueError(f"第 {index} 条 item 的 task 是空白，请写待办内容。")
+            return self
+
+        if not self.sections:
+            examples = {
+                "weekly_report": '例如 [{"heading": "本周完成", "bullets": ["…"]}]',
+                "letter": '例如 [{"heading": "正文", "bullets": ["尊敬的王老师：", "…"]}]',
+                "copywriting": '例如 [{"heading": "朋友圈版", "bullets": ["…"]}]',
+            }
+            raise ValueError(
+                f"template={self.template!r} 需要至少 1 个 section，{examples[self.template]}。"
+            )
+        for index, section in enumerate(self.sections, 1):
+            if self.template != "letter" and not section.heading.strip():
+                raise ValueError(f"第 {index} 个 section 的 heading 是空白，请写一个小节标题。")
+            if self.template != "weekly_report" and not any(b.strip() for b in section.bullets):
+                what = "一段正文" if self.template == "letter" else "一条内容"
+                raise ValueError(
+                    f"第 {index} 个 section 的 bullets 是空的；"
+                    f"template={self.template!r} 每节至少要写{what}。"
+                )
         return self
 
 
@@ -166,8 +227,16 @@ def _use_cjk_font(doc: Any, font_name: str = "微软雅黑") -> None:
         style.element.rPr.rFonts.set(qn("w:eastAsia"), font_name)
 
 
-def _render_weekly_report(args: DocumentWriterArgs, now: datetime) -> bytes:
-    """按 sections 生成 Word 周报，返回 .docx 文件字节。"""
+def _render_sections_docx(args: DocumentWriterArgs, now: datetime, kind: str) -> bytes:
+    """按 sections 生成 Word 文档，返回 .docx 文件字节（周报 / 书信 / 文案 共用骨架）。
+
+    骨架：Title 大标题（可带居中斜体副标题）→ 逐节「Heading 1 小节标题 + 内容」→ 右下角生成时间。
+    差别只在版式（kind）：
+      - weekly_report：内容打项目符号（List Bullet），空小节写「（暂无）」；
+      - letter：小节标题可留空（空了就不打标题）；每条 bullet 是一段正文（普通段落，不打项目符号），
+        空小节不写占位（书信里写「（暂无）」很怪）；
+      - copywriting：小节标题必填（版本 / 渠道）；每条 bullet 是一段文案（普通段落，方便整段复制）。
+    """
     from docx import Document
     from docx.enum.text import WD_ALIGN_PARAGRAPH
     from docx.shared import Pt
@@ -175,7 +244,7 @@ def _render_weekly_report(args: DocumentWriterArgs, now: datetime) -> bytes:
     doc = Document()
     _use_cjk_font(doc)
 
-    title = args.title.strip() or "工作周报"
+    title = args.title.strip() or _DOCX_DEFAULT_TITLES[kind]
     doc.core_properties.title = title
 
     doc.add_heading(title, level=0)          # Title 样式：大标题
@@ -188,13 +257,19 @@ def _render_weekly_report(args: DocumentWriterArgs, now: datetime) -> bytes:
         run.font.size = Pt(10.5)
 
     for section in args.sections:
-        doc.add_heading(section.heading.strip(), level=1)   # Heading 1 样式：小节标题
+        heading = section.heading.strip()
+        if heading:
+            doc.add_heading(heading, level=1)   # Heading 1 样式：小节标题（书信可留空）
         bullets = [bullet.strip() for bullet in section.bullets if bullet.strip()]
-        if bullets:
-            for bullet in bullets:
-                doc.add_paragraph(bullet, style="List Bullet")   # 项目符号列表
+        if kind == "weekly_report":
+            if bullets:
+                for bullet in bullets:
+                    doc.add_paragraph(bullet, style="List Bullet")   # 项目符号列表
+            else:
+                doc.add_paragraph("（暂无）")
         else:
-            doc.add_paragraph("（暂无）")
+            for bullet in bullets:
+                doc.add_paragraph(bullet)       # 书信 / 文案：正文段落，不打项目符号
 
     note = doc.add_paragraph()
     note.alignment = WD_ALIGN_PARAGRAPH.RIGHT
@@ -205,6 +280,21 @@ def _render_weekly_report(args: DocumentWriterArgs, now: datetime) -> bytes:
     buf = io.BytesIO()
     doc.save(buf)          # 先写内存，落盘统一由 run() 做原子替换
     return buf.getvalue()
+
+
+def _render_weekly_report(args: DocumentWriterArgs, now: datetime) -> bytes:
+    """周报：sections 每节「小节标题 + 项目符号要点」，空小节写「（暂无）」。"""
+    return _render_sections_docx(args, now, "weekly_report")
+
+
+def _render_letter(args: DocumentWriterArgs, now: datetime) -> bytes:
+    """书信：sections 的 heading 可留空，每条 bullet 是一段正文（称呼 / 正文 / 落款）。"""
+    return _render_sections_docx(args, now, "letter")
+
+
+def _render_copywriting(args: DocumentWriterArgs, now: datetime) -> bytes:
+    """文案：sections 每节 heading 是版本 / 渠道，每条 bullet 是一段文案。"""
+    return _render_sections_docx(args, now, "copywriting")
 
 
 def _render_todo_list(args: DocumentWriterArgs, now: datetime) -> bytes:
@@ -294,13 +384,18 @@ def _render_todo_list(args: DocumentWriterArgs, now: datetime) -> bytes:
 class DocumentWriterTool(_WorkspaceTool):
     name = "document_writer"
     description = (
-        "按模板生成文档并保存到工作区：Word 周报（.docx）或 Excel 待办清单（.xlsx），返回生成的文件路径。"
-        "当用户说“写一份周报 / 整理成 Word 文档 / 生成周报 / 做一个待办清单 / 导出成 Excel 表格”时使用。"
-        "两种模板：template='weekly_report' 生成周报，需要 sections（每节 heading + bullets）；"
-        "template='todo_list' 生成待办清单，需要 items（每条 task / owner / due / priority / done）。"
+        "按模板生成文档并保存到工作区：Word 周报 / 书信 / 文案（.docx）或 Excel 待办清单（.xlsx），"
+        "返回生成的文件路径。"
+        "当用户说“写一份周报 / 写一封信 / 写封感谢信 / 求职信 / 情书 / 道歉信 / 写个宣传文案 / "
+        "朋友圈文案 / 小红书文案 / 演讲稿 / 祝福语 / 整理成 Word 文档 / 做一个待办清单 / 导出成 Excel 表格”时使用。"
+        "四个模板（template）："
+        "weekly_report=周报，需要 sections（每节 heading + bullets 要点，空小节写“（暂无）”）；"
+        "letter=书信，sections 的 heading 可留空，每条 bullet 是一段正文（称呼 / 正文 / 落款各一条）；"
+        "copywriting=文案，sections 每节 heading 写版本或渠道（如“朋友圈版”“小红书版”），bullets 每项是一条文案；"
+        "todo_list=待办清单，需要 items（每条 task / owner / due / priority / done）。"
         "这是需要用户确认的高风险操作（L3）。"
         "限制：只能写工作区内的相对路径，path 后缀必须与模板一致（.docx / .xlsx）；"
-        "默认 mode='create'，同名文件已存在会失败，覆盖用 mode='overwrite'；只支持这两个模板。"
+        "默认 mode='create'，同名文件已存在会失败，覆盖用 mode='overwrite'；只支持这四个模板。"
     )
     args_schema = DocumentWriterArgs
     permission = "L3"   # requires_confirmation 自动为 True：生成文件不可撤销，必须先经用户确认
@@ -362,12 +457,12 @@ class DocumentWriterTool(_WorkspaceTool):
 
         now = datetime.now()
         try:
-            if args.template == "weekly_report":
-                data = _render_weekly_report(args, now)
-            else:
+            if args.template == "todo_list":
                 data = _render_todo_list(args, now)
+            else:
+                data = _render_sections_docx(args, now, args.template)
         except ImportError as err:
-            package = "python-docx" if args.template == "weekly_report" else "openpyxl"
+            package = "openpyxl" if args.template == "todo_list" else "python-docx"
             return ToolResult(
                 False,
                 error=(
@@ -391,12 +486,13 @@ class DocumentWriterTool(_WorkspaceTool):
             return ToolResult(False, error=f"写入 {_label(root, target)} 失败：{err}")
 
         label = _label(root, target)
-        if args.template == "weekly_report":
-            bullet_count = sum(len([b for b in s.bullets if b.strip()]) for s in args.sections)
-            what = f"Word 周报（{len(args.sections)} 个小节、{bullet_count} 条要点）"
-        else:
+        if args.template == "todo_list":
             done_count = sum(1 for item in args.items if item.done)
             what = f"Excel 待办清单（{len(args.items)} 条待办，已完成 {done_count} 条）"
+        else:
+            kind_label, unit = _DOCX_KIND_LABEL[args.template]
+            bullet_count = sum(len([b for b in s.bullets if b.strip()]) for s in args.sections)
+            what = f"{kind_label}（{len(args.sections)} 个小节、{bullet_count} {unit}）"
         return ToolResult(
             True,
             output=f"已生成 {what}：{label}，{_human_size(size)}。",

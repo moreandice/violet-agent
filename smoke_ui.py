@@ -249,8 +249,8 @@ def main() -> int:
     print("tts_fallback:", "OK" if fallback_ok else "FAIL")
 
     # 摘要播报 + 「音频能播了回复框才打字」：
-    #   ① 口播稿（summarize_for_tts）整句截断：≤2 句 / ≤100 字（约 15 秒语音）整篇照念；
-    #      超预算停在句子边界，绝不把一句话切成半句（旧版 80 字硬截断会把残句送去合成）
+    #   ① 口播稿（summarize_for_tts）10.15 规则：短回答（≤2 句或≤100 字）整篇照念；
+    #      长回答「首句 + 尾句 + 中间内容请查看回复区。」——只做整句抽取、不切半句（不补「…」）
     #   ② 回复区打字由 speak 的 on_play 触发（音频可播那一刻）；on_audio_finish 只兜底不重复打字
     captured: list[str] = []
     shown: list[str] = []
@@ -291,15 +291,28 @@ def main() -> int:
         spoken = captured[0] if captured else ""
         trunc_ok = (
             len(captured) == 1
+            and spoken.startswith("第1句")              # 首句：主题
+            and "第8句" in spoken                       # 尾句：没有小节标签 → 取最后一句
+            and "中间内容请查看回复区。" in spoken       # 有省略 → 提示去回复区看全文
+            and "第4句" not in spoken                   # 中间句不念
+            and "…" not in spoken                       # 不补省略号
             and 0 < len(spoken) < len(long_answer)
-            and spoken.endswith("。")            # 停在整句结尾，不切半句、不补「…」
-            and long_answer.startswith(spoken)   # 原文前缀
-            and spoken.count("第") <= 2          # 最多 2 句
-            and len(spoken) <= 100              # 最多 100 字
             and shown == [long_answer]
             and chat.reply_display.toPlainText() == "薇尔莉特：" + long_answer
         )
-        tts_summary_ok = full_ok and trunc_ok
+        # 10.14：用户点名「朗读」→ 不走摘要，整篇照念（回复区仍是全文）
+        captured.clear()
+        shown.clear()
+        chat._on_reply(long_answer, "请把这段话朗读一遍")
+        QTest.qWait(300)
+        spoken = captured[0] if captured else ""
+        read_aloud_ok = (
+            len(captured) == 1
+            and spoken == long_answer
+            and shown == [long_answer]
+            and chat.reply_display.toPlainText() == "薇尔莉特：" + long_answer
+        )
+        tts_summary_ok = full_ok and trunc_ok and read_aloud_ok
 
         # 音频未就绪 → 回复框先不打字；on_play 才打字；on_audio_finish 不重复触发
         captured.clear()

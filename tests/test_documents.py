@@ -2,7 +2,7 @@ r"""document_writer 的回归测试（离线、可重复）。
 
 覆盖：
 - 注册表里是第 8 个内置工具，权限 L3 → requires_confirmation 自动为 True；
-- 两个模板的真实产物：docx 打开后逐段查标题/小节/要点/样式，xlsx 打开后逐格查表头/数据/冻结/筛选；
+- 四个模板的真实产物：docx（周报 / 书信 / 文案）打开后逐段查标题/小节/要点/样式，xlsx 打开后逐格查表头/数据/冻结/筛选；
 - 模板校验（缺 sections / 缺 items / 空白 heading / 非法优先级）在 pydantic 阶段就被拦下；
 - 后缀不匹配、create 不覆盖已有文件、overwrite 才覆盖、路径沙箱越界；
 - python-docx 未安装时是 ok=False 的可读提示（不是 import 期崩溃）。
@@ -57,6 +57,47 @@ def _todo(**overrides):
             {"task": "写实习简历", "owner": "我", "due": "周五", "priority": "高"},
             {"task": "整理评测报告", "owner": "我", "due": "周日", "priority": "中", "done": True},
             {"task": "看论文", "priority": "低"},
+        ],
+    }
+    data.update(overrides)
+    return data
+
+
+def _letter(**overrides):
+    """10.15：书信模板 —— heading 留空、每条 bullet 是一段正文。"""
+    data = {
+        "template": "letter",
+        "path": "letters/致王老师的感谢信.docx",
+        "title": "感谢信",
+        "subtitle": "致王老师",
+        "sections": [
+            {
+                "heading": "",
+                "bullets": [
+                    "尊敬的王老师：",
+                    "感谢您这一学期的悉心指导。",
+                    "此致",
+                    "敬礼！",
+                    "学生：张三",
+                    "2026年12月26日",
+                ],
+            },
+        ],
+    }
+    data.update(overrides)
+    return data
+
+
+def _copy(**overrides):
+    """10.15：文案模板 —— 每节 heading 是版本 / 渠道，每条 bullet 是一条文案。"""
+    data = {
+        "template": "copywriting",
+        "path": "copy/新品文案-2026-12-26.docx",
+        "title": "新品上市文案",
+        "subtitle": "平台：朋友圈",
+        "sections": [
+            {"heading": "朋友圈版", "bullets": ["一杯热咖啡，暖你一整个冬天。", "新品上市，第二杯半价。"]},
+            {"heading": "小红书版", "bullets": ["冬天的第一杯热咖啡，我替你尝过了。"]},
         ],
     }
     data.update(overrides)
@@ -157,6 +198,99 @@ def test_todo_list_title_falls_back_to_default(root):
     assert res.ok, res.error
     ws = openpyxl.load_workbook(root / "lists" / "待办清单-2026-12-24.xlsx").active
     assert ws["A1"].value == "待办清单"
+
+
+# ------------------------------------------------------- 10.15：书信 / 文案（同一份 sections，不同版式）
+
+
+def test_letter_docx_content(root):
+    docx = pytest.importorskip("docx")
+
+    res = DocumentWriterTool(root).safe_run(_letter())
+    assert res.ok, res.error
+
+    target = root / "letters" / "致王老师的感谢信.docx"
+    assert target.exists() and zipfile.is_zipfile(target)
+    assert res.artifacts == [str(target)]
+    assert "Word 书信" in res.output and "1 个小节" in res.output and "6 段正文" in res.output
+
+    doc = docx.Document(str(target))
+    texts = [p.text for p in doc.paragraphs]
+    assert texts[0] == "感谢信" and doc.paragraphs[0].style.name == "Title"
+    assert "致王老师" in texts
+    assert (
+        texts.index("尊敬的王老师：")
+        < texts.index("感谢您这一学期的悉心指导。")
+        < texts.index("学生：张三")
+    )
+    assert doc.core_properties.title == "感谢信"
+
+    # 书信正文是普通段落，不打项目符号；heading 留空 → 不多出一个小节标题段
+    styles = {p.text: p.style.name for p in doc.paragraphs}
+    assert styles["感谢您这一学期的悉心指导。"] == "Normal"
+    assert "List Bullet" not in styles.values()
+    assert "Heading 1" not in styles.values()
+    assert texts[:2] == ["感谢信", "致王老师"]         # 标题 → 副标题 → 正文，中间没有空标题
+
+
+def test_letter_title_falls_back_to_default(root):
+    docx = pytest.importorskip("docx")
+    res = DocumentWriterTool(root).safe_run(
+        _letter(title="", subtitle="", sections=[{"heading": "", "bullets": ["见字如面。"]}])
+    )
+    assert res.ok, res.error
+    doc = docx.Document(str(root / "letters" / "致王老师的感谢信.docx"))
+    texts = [p.text for p in doc.paragraphs]
+    assert texts[0] == "书信"
+    assert "见字如面。" in texts
+
+
+def test_copywriting_docx_content(root):
+    docx = pytest.importorskip("docx")
+
+    res = DocumentWriterTool(root).safe_run(_copy())
+    assert res.ok, res.error
+
+    target = root / "copy" / "新品文案-2026-12-26.docx"
+    assert target.exists() and zipfile.is_zipfile(target)
+    assert res.artifacts == [str(target)]
+    assert "Word 文案" in res.output and "2 个小节" in res.output and "3 条内容" in res.output
+
+    doc = docx.Document(str(target))
+    texts = [p.text for p in doc.paragraphs]
+    assert texts[0] == "新品上市文案" and doc.paragraphs[0].style.name == "Title"
+    assert "平台：朋友圈" in texts
+    assert (
+        texts.index("朋友圈版")
+        < texts.index("一杯热咖啡，暖你一整个冬天。")
+        < texts.index("小红书版")
+        < texts.index("冬天的第一杯热咖啡，我替你尝过了。")
+    )
+    styles = {p.text: p.style.name for p in doc.paragraphs}
+    assert styles["朋友圈版"] == "Heading 1"
+    assert styles["一杯热咖啡，暖你一整个冬天。"] == "Normal"   # 文案是正文段落，不打项目符号
+    assert "List Bullet" not in styles.values()
+
+
+def test_letter_and_copywriting_validation(root):
+    # 书信：heading 可留空，但每节至少要有一段正文
+    res = DocumentWriterTool(root).safe_run(_letter(sections=[{"heading": "正文", "bullets": []}]))
+    assert not res.ok and "bullets" in res.error and "section" in res.error
+    assert not (root / "letters").exists()
+
+    # 文案：heading 必填（版本 / 渠道），且每节至少一条内容；没有 sections 直接拒绝
+    res = DocumentWriterTool(root).safe_run(_copy(sections=[{"heading": "  ", "bullets": ["x"]}]))
+    assert not res.ok and "heading" in res.error
+    res = DocumentWriterTool(root).safe_run(_copy(sections=[{"heading": "朋友圈版", "bullets": []}]))
+    assert not res.ok and "bullets" in res.error
+    res = DocumentWriterTool(root).safe_run(_letter(sections=[]))
+    assert not res.ok and "section" in res.error
+
+    # 书信 / 文案 都是 .docx：后缀写错要报清楚
+    res = DocumentWriterTool(root).safe_run(_letter(path="letters/感谢信.xlsx"))
+    assert not res.ok and ".docx" in res.error and ".xlsx" in res.error
+    res = DocumentWriterTool(root).safe_run(_copy(path="copy/文案.xlsx"))
+    assert not res.ok and ".docx" in res.error
 
 
 # ------------------------------------------------------------ 参数校验（pydantic 阶段）

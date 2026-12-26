@@ -216,6 +216,23 @@ def main(argv: list[str] | None = None) -> int:
                 True,
                 "artifacts=" + str(report_res.artifacts),
             )
+            letter_res = document_writer.safe_run(
+                {
+                    "template": "letter",
+                    "path": "docs/感谢信-2026-12-24.docx",
+                    "title": "感谢信",
+                    "sections": [
+                        {"bullets": ["您好！感谢您这段时间的耐心指导。"]},
+                        {"heading": "此致", "bullets": ["敬礼"]},
+                    ],
+                }
+            )
+            trial(
+                'document_writer(template="letter", path="docs/感谢信-2026-12-24.docx", sections=[无标题段落…])',
+                letter_res,
+                True,
+                "同一套 sections 结构，版式换成正文段落（heading 可留空）",
+            )
 
         clipboard = _MemoryClipboard("演示：原来的剪贴板文本")
         trial(
@@ -320,7 +337,7 @@ def main(argv: list[str] | None = None) -> int:
                 }
             ),
             False,
-            "后缀必须跟模板一致：weekly_report → .docx，todo_list → .xlsx",
+            "后缀必须跟模板一致：weekly_report / letter / copywriting → .docx，todo_list → .xlsx",
         )
         checks += 1
         escaped = (sandbox / "evil.txt").exists()

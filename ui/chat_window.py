@@ -30,7 +30,13 @@ import runtime
 from agent.trace import AgentResult, JsonlTrace
 from core import tts_service
 from core.logging_setup import logger
-from core.tts import check_api, speak, summarize_for_tts
+from core.tts import (
+    check_api,
+    full_text_for_tts,
+    is_read_aloud_request,
+    speak,
+    summarize_for_tts,
+)
 import core.tts as tts_mod
 from memory.long_term import LongTermMemory
 from memory.reflection import ReflectionStore
@@ -656,10 +662,11 @@ class ChatWindow(QMainWindow):
     def _on_result(self, result: AgentResult) -> None:
         """主线程槽：Agent 任务结束（成功走回复；失败显示兜底文案并留技术日志）。"""
         if result.ok:
-            if self._pending_task:
-                self._memory.add_turn(self._pending_task, result.answer)
+            question = self._pending_task
+            if question:
+                self._memory.add_turn(question, result.answer)
             self._pending_task = ""
-            self._on_reply(result.answer)
+            self._on_reply(result.answer, question)
             return
 
         self._pending_task = ""
@@ -671,7 +678,8 @@ class ChatWindow(QMainWindow):
 
     # ------------------------------------------------------------ 回复
 
-    def _on_reply(self, answer: str) -> None:
+    def _on_reply(self, answer: str, question: str = "") -> None:
+        """回复上屏 + 朗读。`question` 是用户刚才那句话（判断是不是点名「朗读」→ 全文通道，见 10.14）。"""
         self._log_history(f"薇尔莉特：{answer}\n")
 
         # 回复区开始打字只允许启动一次（打字机 + 立绘切「说话」）；可能从后台线程被调，
@@ -688,8 +696,14 @@ class ChatWindow(QMainWindow):
             _start_text_once()
             return
 
-        # 口播稿：整句截断的摘要（不切半句）；回复区 / 侧栏仍显示全文。
-        spoken = summarize_for_tts(answer)
+        # 口播稿（回复区 / 侧栏仍显示全文）：
+        #   - 默认（10.15 方案②）：短回答（≤2 句 或 ≤100 字）整篇全念；长回答只念「首句 + 尾句
+        #     （优先带小节标签的句子）+ 中间内容请查看回复区。」，整句边界切、绝不切半句；
+        #   - 用户点名「朗读 / 读一下 / 念一遍」：念全文（10.14，去 markdown 后的正文，不摘要）。
+        if is_read_aloud_request(question):
+            spoken = full_text_for_tts(answer)
+        else:
+            spoken = summarize_for_tts(answer)
         if not spoken:
             _start_text_once()
             return
