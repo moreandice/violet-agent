@@ -351,7 +351,12 @@ def main() -> int:
 
     # 语音伪流式接线（离线替身）：空格按下 → start_listening(on_partial/on_final) →
     # 增量只推输入框不发送 → 松键 stop_listening → 终稿 voice_result →
-    # 失败文案不发送 / 正常文案走 send_message / ESC 取消并清掉草稿
+    # 失败文案不发送 / 正常文案走 send_message / ESC 取消并清掉草稿。
+    # ESC 取消要覆盖三处（2026-12-26 补）：① 收音中；② 松开空格后的「识别中」（_voice_active 仍为 True）；
+    # ③ 焦点在输入框里（eventFilter 兜底）；「识别中」再按空格则作废上一次重录。
+    # 取消后迟到的终稿必须被丢掉，不能「取消了还是发出去」。
+    # 输入框是「打字区」（2026-12-26 补）：焦点在输入框里按空格 = 打空格、绝不收音；
+    # 输入框被禁用（「薇尔莉特正在书写中...」）时按空格也不开新会话。
     from PyQt6.QtCore import QEvent
     from PyQt6.QtGui import QKeyEvent
 
@@ -374,44 +379,168 @@ def main() -> int:
     voice_ok = False
     try:
         press = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Space, Qt.KeyboardModifier.NoModifier)
+        release = QKeyEvent(QEvent.Type.KeyRelease, Qt.Key.Key_Space, Qt.KeyboardModifier.NoModifier)
+        esc = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier)
+
+        # ① 空格按下 → 开会话；增量只进输入框，不发送
         chat.keyPressEvent(press)
         started = (
             len(calls["start"]) == 1
             and all(callback is not None for callback in calls["start"][0])
             and chat.is_recording
+            and chat._voice_active
         )
-        # 边说边出字：增量只进输入框，不触发发送
         chat._voice_partial_callback("今天襄阳")
         QTest.qWait(50)
         partial_ok = chat.input_box.text() == "今天襄阳" and chat._worker is None
-        # ESC 取消：调 cancel、恢复空闲、清掉草稿
-        chat.keyPressEvent(
-            QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier)
-        )
+
+        # ② 收音中按 ESC：调 cancel、恢复空闲、清掉草稿；之后松键不再 stop，迟到终稿不发送
+        chat.keyPressEvent(esc)
         cancel_ok = (
             calls["cancel"] == 1
             and chat.is_recording is False
+            and chat._voice_active is False
             and chat.input_box.text() == ""
             and "已取消语音输入" in chat.reply_display.toPlainText()
         )
-        # 再按一次：松键 → stop_listening（没出终稿才会等识别）
+        chat.keyReleaseEvent(release)
+        chat.voice_result.emit("取消之后才到的终稿")
+        QTest.qWait(50)
+        cancel_late_ok = calls["stop"] == 0 and chat._worker is None
+
+        # ③ 再按一次：松键 → stop_listening → 提示「识别中」（会话还没结束）；
+        #    这时按 ESC 同样取消，迟到的终稿也不发送
         chat.keyPressEvent(press)
         chat._voice_partial_callback("你好")
-        QTest.qWait(50)
-        chat.keyReleaseEvent(
-            QKeyEvent(QEvent.Type.KeyRelease, Qt.Key.Key_Space, Qt.KeyboardModifier.NoModifier)
+        QTest.qWait(30)
+        chat.keyReleaseEvent(release)
+        release_ok = (
+            calls["stop"] == 1
+            and chat.is_recording is False
+            and chat._voice_active is True
+            and "正在识别语音" in chat.reply_display.toPlainText()
         )
-        release_ok = calls["stop"] == 1 and chat.is_recording is False
-        # 终稿是失败文案：不发送、清掉草稿
+        chat.keyPressEvent(esc)
+        recognizing_esc_ok = (
+            calls["cancel"] == 2
+            and chat._voice_active is False
+            and "已取消语音输入" in chat.reply_display.toPlainText()
+        )
+        chat.voice_result.emit("识别中取消之后才到的终稿")
+        QTest.qWait(50)
+        recognizing_late_ok = chat._worker is None and chat.input_box.text() == ""
+
+        # ④ 焦点在输入框里时按 ESC（走 eventFilter）：正在收音照样能取消
+        chat.setFocus()
+        chat.input_box.clearFocus()
+        chat.keyPressEvent(press)
+        chat.input_box.setFocus()
+        QTest.qWait(20)
+        QTest.keyPress(chat.input_box, Qt.Key.Key_Escape)
+        QTest.qWait(30)
+        focus_esc_ok = calls["cancel"] == 3 and chat._voice_active is False
+        chat.setFocus()
+        chat.input_box.clearFocus()
+        QTest.qWait(20)
+
+        # ④b 「识别中」又按空格：上一次还没出终稿 → 先作废那一句，再重新收音（不能被上一句的终稿顶上）
+        chat.keyPressEvent(press)
+        chat._voice_partial_callback("重说一遍")
+        QTest.qWait(30)
+        chat.keyReleaseEvent(release)
+        cancel_before = calls["cancel"]
+        start_before = len(calls["start"])
+        chat.keyPressEvent(press)
+        re_record_ok = (
+            calls["cancel"] == cancel_before + 1
+            and len(calls["start"]) == start_before + 1
+            and chat.is_recording is True
+            and chat._voice_active is True
+        )
+        chat.keyPressEvent(esc)     # 收掉这次重录，后面从干净的空闲态继续
+        chat.keyReleaseEvent(release)
+
+        # ④c 焦点在输入框里（正在打字）：空格只是打字，绝不收音
+        #     （QLineEdit 自己吃掉空格，事件冒不到窗口 keyPressEvent；这里用真键盘事件走一遍）
+        chat.input_box.clear()
+        chat.input_box.setFocus()
+        QTest.qWait(20)
+        start_before = len(calls["start"])
+        QTest.keyPress(chat.input_box, Qt.Key.Key_Space)
+        QTest.keyRelease(chat.input_box, Qt.Key.Key_Space)
+        QTest.qWait(20)
+        typing_space_ok = (
+            len(calls["start"]) == start_before
+            and chat.is_recording is False
+            and chat._voice_active is False
+            and chat.input_box.text() == " "
+        )
+        chat.input_box.clear()
+        chat.input_box.clearFocus()
+        chat.setFocus()
+        QTest.qWait(20)
+
+        # ④d 输入框不可用（「薇尔莉特正在书写中...」）：按空格也不开新会话
+        chat.input_box.setEnabled(False)
+        start_before = len(calls["start"])
+        chat.keyPressEvent(press)
+        busy_space_ok = (
+            len(calls["start"]) == start_before
+            and chat.is_recording is False
+            and chat._voice_active is False
+        )
+        chat.keyReleaseEvent(release)
+        chat.input_box.setEnabled(True)
+        chat.setFocus()
+        QTest.qWait(20)
+
+        # ⑤ 终稿是失败文案：不发送、清掉草稿；会话随之收尾（可以开下一次）
+        chat.keyPressEvent(press)
+        chat._voice_partial_callback("你好")
+        QTest.qWait(30)
+        chat.keyReleaseEvent(release)
         chat.voice_result.emit("未检测到语音，请重试")
         QTest.qWait(50)
-        fail_ok = "语音识别失败" in chat.reply_display.toPlainText() and chat.input_box.text() == ""
-        # 终稿是正常文本：走 send_message（AgentWorker 替身，不联网、不调模型）
+        fail_ok = (
+            "语音识别失败" in chat.reply_display.toPlainText()
+            and chat.input_box.text() == ""
+            and chat._voice_active is False
+            and chat.is_recording is False
+        )
+
+        # ⑥ 终稿是正常文本：走 send_message（AgentWorker 替身，不联网、不调模型）。
+        #    这条是「空格还按着、静音端点就出终稿」的路径：终稿后状态复位，再松键不能多 stop 一次
         chat.input_box.setEnabled(True)
+        chat.keyPressEvent(press)
         chat.voice_result.emit("这份周报帮我存成 docx")
         QTest.qWait(50)
-        send_voice_ok = _WorkerStub.last_task == "这份周报帮我存成 docx"
-        voice_ok = started and partial_ok and cancel_ok and release_ok and fail_ok and send_voice_ok
+        send_voice_ok = (
+            _WorkerStub.last_task == "这份周报帮我存成 docx"
+            and chat.is_recording is False
+            and chat._voice_active is False
+        )
+        stop_before_auto = calls["stop"]
+        chat.keyReleaseEvent(release)
+        auto_end_ok = calls["stop"] == stop_before_auto  # 终稿已到：这次松键不能再 stop 一次
+
+        voice_ok = all(
+            [
+                started,
+                partial_ok,
+                cancel_ok,
+                cancel_late_ok,
+                release_ok,
+                recognizing_esc_ok,
+                recognizing_late_ok,
+                focus_esc_ok,
+                re_record_ok,
+                fail_ok,
+                send_voice_ok,
+                auto_end_ok,
+                typing_space_ok,
+                busy_space_ok,
+            ]
+        )
     finally:
         chat_mod.start_listening, chat_mod.stop_listening, chat_mod.cancel_listening = (
             original_start,
@@ -422,6 +551,7 @@ def main() -> int:
         chat._worker = None
         chat._pending_task = ""
         chat.is_recording = False
+        chat._voice_active = False
         chat._voice_partial_text = ""
         chat.input_box.setEnabled(True)
         chat.input_box.clear()

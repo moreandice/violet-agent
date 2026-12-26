@@ -214,7 +214,12 @@ class ChatWindow(QMainWindow):
         self._bridge = ConfirmBridge(self)
         self._tracer = JsonlTrace()
         self.is_recording = False
-        # 语音伪流式：已经推进输入框的半截草稿 / 本次语音是否已出过终稿（防松键重复发送）
+        # 语音会话状态机（见 _begin_voice_input / _cancel_voice_input / _on_voice_result）：
+        #   _voice_active      一次语音输入还没收尾（按住空格的「收音中」或松键后的「识别中」）——ESC 只看它，
+        #                      所以两个阶段都能取消；取消 / 出终稿 / 失败 / 关闭窗口都归 False；
+        #   _voice_final_seen  本次是否已出过终稿（静音端点先出终稿的话，松键就不必再 stop 一次）；
+        #   _voice_partial_text 已经推进输入框的半截草稿（取消时只清自己的，不动用户手打的字）。
+        self._voice_active = False
         self._voice_partial_text = ""
         self._voice_final_seen = False
 
@@ -286,31 +291,31 @@ class ChatWindow(QMainWindow):
     def keyPressEvent(self, event) -> None:
         if event.isAutoRepeat():
             return
-        if self.input_box.hasFocus():  # 正在打字时不拦截按键
+        key = event.key()
+        # ESC 取消放在最前面：收音中 / 松键后的「识别中」都算一次没结束的语音会话（_voice_active），
+        # 不受下面「输入框有焦点就不拦键」的影响——否则点过输入框（如截图后自动聚焦）ESC 就失灵了。
+        if key == Qt.Key.Key_Escape and self._voice_active:
+            self._cancel_voice_input()
+            event.accept()
+            return
+        if self.input_box.hasFocus():
+            # 正在打字：输入框是「打字区」，空格就是打空格，绝不收音（QLineEdit 自己会吃掉空格，
+            # 事件本就不会冒到这里的 keyPressEvent；这条 return 是兜底，别让空格分支有机会跑到）
             super().keyPressEvent(event)
             return
 
-        if event.key() == Qt.Key.Key_Escape and self.is_recording:
-            self.is_recording = False
-            cancel_listening()  # 作废本次会话：录音线程退出，终稿不再回调
-            self._clear_voice_partial()
-            self.reply_display.setPlainText("已取消语音输入")
-            self._log_history("【语音】已取消本次语音输入\n")
-            event.accept()
-            return
-
-        if event.key() == Qt.Key.Key_Space and not self.is_recording:
-            self.is_recording = True
-            self._voice_final_seen = False
-            self._voice_partial_text = ""
-            start_listening(
-                on_partial=self._voice_partial_callback,
-                on_final=self._voice_callback,
-            )
-            self.reply_display.setPlainText(
-                "按住空格说话，说完停顿 0.8 秒或松开发送 | ESC 取消"
-            )
-            self._log_history("【语音】开始收音...\n")
+        if key == Qt.Key.Key_Space and not self.is_recording:
+            # 输入框不可用（「薇尔莉特正在书写中...」/ 上一条还在跑）时也不收音：说了也发不出去
+            # （send_message 开头会因 worker 还在跑把消息丢掉），不如别开这次会话。
+            if not self.input_box.isEnabled():
+                event.accept()
+                return
+            # 空格只在「没按着」时开新会话；若此刻还在上一次的「识别中」（还没出终稿），
+            # 这一次空格等于放弃那一句、重新收音（和旧行为一致：不能让上一句的终稿顶着新会话发出去）
+            if self._voice_active:
+                cancel_listening()
+                self._clear_voice_partial()
+            self._begin_voice_input()
             event.accept()
             return
 
@@ -319,15 +324,13 @@ class ChatWindow(QMainWindow):
     def keyReleaseEvent(self, event) -> None:
         if event.isAutoRepeat():
             return
-        if self.input_box.hasFocus():
-            super().keyReleaseEvent(event)
-            return
-
+        # 收音会话的松键收尾先判：哪怕焦点此刻跑到了输入框，也要把这次会话收掉。
         if event.key() == Qt.Key.Key_Space and self.is_recording:
             self.is_recording = False
             if not self._voice_final_seen:
-                # 还没出终稿（静音端点没触发）：让收音线程收尾，终稿经 voice_result 送回
-                self.reply_display.setPlainText("正在识别语音...")
+                # 还没出终稿（静音端点没触发）：让收音线程收尾，终稿经 voice_result 送回。
+                # 从这里到终稿到达之前是「识别中」：_voice_active 仍为 True，按 ESC 照样能取消。
+                self.reply_display.setPlainText("正在识别语音...（ESC 取消）")
                 self._log_history("【语音】停止收音，识别中...\n")
                 stop_listening()
             # 终稿若已在按住期间由静音端点自动送达并发送，松开按键就不再重复处理
@@ -335,6 +338,39 @@ class ChatWindow(QMainWindow):
             return
 
         super().keyReleaseEvent(event)
+
+    # -------------------------------------------------------- 语音会话状态机
+
+    def _begin_voice_input(self) -> None:
+        """空格按下：开一次语音会话（收音中）。"""
+        self.is_recording = True
+        self._voice_active = True
+        self._voice_final_seen = False
+        self._voice_partial_text = ""
+        start_listening(
+            on_partial=self._voice_partial_callback,
+            on_final=self._voice_callback,
+        )
+        self.reply_display.setPlainText(
+            "按住空格说话，说完停顿 0.8 秒或松开发送 | ESC 取消"
+        )
+        self._log_history("【语音】开始收音...\n")
+
+    def _cancel_voice_input(self) -> None:
+        """ESC：作废本次语音输入（收音中 / 识别中都行）。
+
+        两件事都要做才算真取消：
+        - cancel_listening()：作废 voice_input 那边的会话，录音线程退出且终稿不再回调；
+        - UI 状态复位：_voice_active=False 之后，取消前已经 emit、还排在 Qt 队列里的迟到终稿
+          会在 _on_voice_result 开头被直接丢掉——不会「取消了还是把话发出去」。
+        """
+        self.is_recording = False
+        self._voice_active = False
+        self._voice_final_seen = True
+        cancel_listening()  # 作废本次会话：录音线程退出，终稿不再回调
+        self._clear_voice_partial()
+        self.reply_display.setPlainText("已取消语音输入")
+        self._log_history("【语音】已取消本次语音输入\n")
 
     # -------------------------------------------------------- 语音回调
 
@@ -360,6 +396,12 @@ class ChatWindow(QMainWindow):
         self._voice_partial_text = ""
 
     def _on_voice_result(self, text: str) -> None:
+        if not self._voice_active:
+            return  # 已取消 / 已收尾之后才到的终稿：丢弃，不发消息也不改界面
+        # 到终稿 = 这次会话结束。静音端点可能在空格还按着的时候就送终稿，这里一并把「收音中」复位
+        # （否则 _voice_active 一直是 True：之后按 ESC 会误显示「已取消」，空格也开不了下一次会话）
+        self.is_recording = False
+        self._voice_active = False
         self._voice_final_seen = True
         fail_words = ["未检测到", "无法识别", "网络异常", "出错", "未找到"]
         if any(word in text for word in fail_words):
@@ -519,12 +561,22 @@ class ChatWindow(QMainWindow):
     # -------------------------------------------------------- 剪贴板贴图
 
     def eventFilter(self, obj, event) -> bool:
-        """输入框上的 Ctrl+V：剪贴板里是图片就接成待发截图；是文字就放行默认粘贴。
+        """输入框上的按键（在 QLineEdit 处理之前先看一眼）：
 
-        这样系统截图（Win+Shift+S，框选/窗口/标注都比抓主屏顺手）也能一键进同一条
-        describe_image 链路：截完回输入框按 Ctrl+V → 输入框提示「截图已就绪」→ 回车发送。
+        - 语音会话进行中按 ESC：取消本次语音输入（焦点在输入框里也生效——QLineEdit 会先吃掉部分按键，
+          不能指望事件再冒泡到 keyPressEvent；吞掉事件后 QLineEdit 也不会再处理这个 ESC）；
+        - Ctrl+V：剪贴板里是图片就接成待发截图；是文字就放行默认粘贴。
+          这样系统截图（Win+Shift+S，框选/窗口/标注都比抓主屏顺手）也能一键进同一条
+          describe_image 链路：截完回输入框按 Ctrl+V → 输入框提示「截图已就绪」→ 回车发送。
         """
         if obj is self.input_box and event.type() == event.Type.KeyPress:
+            if (
+                event.key() == Qt.Key.Key_Escape
+                and not event.isAutoRepeat()
+                and self._voice_active
+            ):
+                self._cancel_voice_input()
+                return True  # 已取消：吞掉 ESC，别让 QLineEdit 再处理
             if (
                 event.key() == Qt.Key.Key_V
                 and event.modifiers() & Qt.KeyboardModifier.ControlModifier
