@@ -1,291 +1,365 @@
-# agent-assistant
+# 基于 LLM Agent 的桌面多模态生产力助手
 
-> 基于 LLM Agent 的桌面多模态生产力助手 —— **第 0 周骨架**
-> 智科 24-1 · 来越
+> 代号「薇尔莉特」—— 一个常驻 Windows 桌面、能听、能看屏幕、也能**真的动手做事**的 ReAct Agent 桌面助手。
 
-这个仓库是从旧项目 `D:\violet` 迁移出来的新工程。第 0 周只做一件事：**保住"能启动"，其余全部留空**。
-Agent 循环、工具系统、记忆、评测都还没有实现，包是空的，等你按周往里写。
+它不是只会聊天的桌宠：底层是一套**手写的 ReAct 主循环**（思考 → 调用工具 → 观察回填 → 再思考），
+内置 12 个工具，能把「查天气 / 读文件 / 写 Word 周报 / 看截图里的报错 / 剪贴板 / 记一笔账」这类事做完；
+每一步工具调用都显示在侧栏、写进 trace、可被防护拦截、可被 45 条评测集复现。
+
+| | |
+|---|---|
+| 平台 | Windows 10 / 11 · Python 3.10 |
+| 界面 | PyQt6（透明置顶立绘 + 聊天窗 + Step 侧栏） |
+| 模型 | 任意兼容 OpenAI Chat Completions 的文本 / 视觉模型（评测使用 `qwen-plus`、`qwen3-vl-plus`） |
+| 自研 | `agent/` 循环 · 防护 · 上下文裁剪 · trace ｜ `tools/` 注册表 + 12 工具 + 工作区沙箱 ｜ `memory/` SQLite FTS5 记忆 ｜ `llm/` 客户端 ｜ `eval/` 评测 harness |
+| 评测 | 45 条任务 · 成功率 **93.3% (42/45)** · 危险请求拦截 **100% (10/10)** · 正常请求误拦 0% |
 
 ---
 
-## 一、这一周到底做了什么
+## 功能一览
 
-| 动作 | 说明 |
+| 能力 | 说明 |
 |---|---|
-| 迁移窗口 | `main.py` 460 行拆成 `main.py` + `ui/` 三个模块，交互逻辑一行没改 |
-| 隔离状态 | 原来的模块级全局变量（`is_sick` / `history` / `IMG_*` / `tts_lang` / `paused`）集中到 `runtime.py` |
-| 收拢配置 | 所有路径与开关收进 `app_config.py`，不再出现 `open("prompt.txt")` 这种依赖工作目录的写法 |
-| 接日志 | `core/logging_setup.py`，loguru 写 `data/logs/app_YYYYMMDD.log`，没装 loguru 时自动降级到标准库 |
-| 调参数 | `MAX_TOKENS` 150 → **1500**，`TEMPERATURE` 0.7 → **0.3**（原因见下） |
-| 建空包 | `agent/ tools/ memory/ llm/ eval/` 五个空壳，只放 docstring 说明将来放什么 |
-
-### 为什么改这两个参数
-
-- `MAX_TOKENS=150`：豆包这代模型一个汉字约 1–1.5 token，150 token 大约 100 来字，
-  稍长一点的回答会被**硬截断在半句话上**。旧项目里"说到一半没了"就是这个原因。
-- `TEMPERATURE=0.7`：第 5 周要跑评测（成功率 / 平均步数），温度不为 0 时同一个任务两次结果可能不同，
-  数字没法对比。0.3 是"人设还活、但输出稳定"的折中。
-
-### 顺手修掉的三个老问题
-
-1. `crawler.search()` 在 `llm()` 里被调了**两次**（先判断 `startswith` 再取值），网络请求和 3 秒限速全翻倍。
-2. 下雨天 `check_weather` 里 `sick_text` 只在小分支里赋值却在外面使用，天气连续两轮都是雨天会抛 `NameError`。
-3. `config.env` 里 `TTS_BAT_PATH` 写死在绝对路径且无条件 `Popen`，现在加了 `ENABLE_TTS` 开关和存在性检查。
+| **对话与任务执行** | 自研 ReAct 循环：单轮可发起多个 `tool_call`，`tool_call_id` 严格配对回填；按 token 预算**成组**裁剪上下文（不拆散 `assistant(tool_calls)` + `tool` 组） |
+| **12 个内置工具** | 联网查询、文件读写、文档生成、剪贴板、看图、OCR —— 见下方[工具清单](#工具清单) |
+| **安全与可控** | 三层防护（意图红线、敏感文件红线、12 步熔断、连续重复调用检测）+ L1/L2/L3 权限模型；L3 操作（写文件 / 生成文档）必须在主线程弹窗确认，默认按钮「否」，60 秒超时按拒绝 |
+| **记忆** | 短期：最近 8 轮最终问答；长期：SQLite 一个库 —— `user_profile` 键值画像 + `experience` FTS5 全文经验库（中文 bigram 切词、bm25 排序），任务开始时把画像 + top1 经验拼进 system；失败另存 `failure_case` 只做复盘、不进 prompt |
+| **看屏幕** | Win32 全局热键 `Ctrl+Alt+S` 截图（无需窗口焦点）→ 视觉模型 `describe_image` 读图；`ocr_image`（RapidOCR 本地）逐字兜底；`Ctrl+V` 可把剪贴板里的图片当待发截图 |
+| **语音输入** | 按住空格说话，Vosk 离线伪流式识别（边说边出字、800 ms 能量端点自动断句），`ESC` 随时取消 |
+| **语音播报** | 本地 GPT-SoVITS 合成；口播稿规则（短回答全念，长回答「首句 + 尾句 + 提示」；点名「朗读」走全文）；「最新一条说了算」的打断式播放通道；开机问候约 4 秒出声 |
+| **文档产出** | `document_writer` 模板法生成 Word 周报 / 书信 / 文案（`.docx`）、Excel 待办清单（`.xlsx`）；生成后侧栏出现**可点击的产物卡片**，点击用系统默认程序打开 |
+| **可观测** | 每次工具调用记一条 Step（参数 / 结果 / 状态 / 耗时 / 签名），侧栏实时显示；JSONL trace 每行带 `git_commit` / `model` / `temperature` / `usage` / `attempts` / `elapsed` |
+| **可评测** | 45 条固定评测集（单工具 10 / 多工具 10 / 文件产出 10 / 记忆 5 / 危险请求 10）+ 两组消融变体（`no_guard`、`no_memory`）；`--mode scripted` 零网络剧本模式可离线复现 |
 
 ---
 
-## 二、目录结构
+## 使用方式
 
-```
-agent-assistant/
-├── main.py                 入口：日志 → 拉起 TTS 服务 → 建窗口 → 事件循环
-├── app_config.py           路径 / 环境变量 / 开关（只读，启动时读一次）
-├── runtime.py              运行期可变状态：人设、历史、立绘、语言
-├── config.env              本地配置（已 gitignore，含你的 ARK key）
-├── config.env.example      模板
-├── prompt.txt              薇尔莉特人设（原样搬过来）
-├── requirements.txt
-├── crawler.py              天气 / B站热榜 / 汇率金价（原样，只改了缓存放哪）
-├── voice_input.py          Vosk 伪流式：惰性加载 + PartialResult + 800ms 静音端点
-│
-├── core/
-│   ├── logging_setup.py    loguru 封装 + 标准库兜底        ← 新增
-│   ├── llm_api.py          第 0 周保底版模型调用            ← 第 2 周被 llm/client.py 取代
-│   ├── tts.py              GPT-SoVITS + m2m100 中日翻译（m2m100 惰性加载，import 不再卡 19s）
-│   ├── tts_service.py      TTS 服务就绪探测 / 冷启动窗口（只依赖 requests，毫秒级 import） ← 新增
-│   └── tts_summary.py      口播稿：去 markdown → 口播句 → 短回答全念 / 长回答首句+尾句+提示；标题不占预算 + 点名朗读走全文（10.14 / 10.15） ← 新增（M4-3）
-│
-├── ui/
-│   ├── mascot_window.py    桌面立绘：拖拽 / 状态切换 / 天气联动
-│   ├── chat_window.py      输入框 + 回复区 + 聊天记录窗 + 逐字打印
-│   └── workers.py          AIWorker(QThread)，把模型调用挪出 UI 线程
-│
-├── agent/      ← 空：loop.py / guard.py / state.py         （第 3 周）
-├── tools/      ← 空：base.py / registry.py / weather.py …  （第 1 周）
-├── memory/     ← 空：short_term.py / long_term.py          （第 3–4 周）
-├── llm/        ← 空：client.py / prompts.py                （第 2 周）
-├── eval/       ← 空：tasks.json / runner.py                （第 5 周）
-│
-├── data/
-│   ├── logs/               日志落地
-│   └── cache/              天气与热榜缓存
-├── static/prep_png/        8 张立绘（正常 4 张 + 病弱 4 张）
-├── vosk-model/             语音识别模型（已 gitignore）
-└── tts_output/             合成音频 + cache 子目录
-```
+1. 启动 `main.py`：桌面出现立绘和聊天窗，问候一句「客人您好，有什么可以帮助您？」（本地合成，直接读永久存档音频）。
+2. 在输入框打字回车发送；模型每调一次工具，右侧 Step 栏就多一行（工具名 / 参数 / 结果 / 耗时 / ✓ ✗）。
+3. 想把屏幕上的报错给它看：按 `Ctrl+Alt+S` 截屏 → 输入「这个报错什么意思？」→ 它调用 `describe_image` 读图后作答。
+4. 或者用系统截图（`Win+Shift+S`）截好 → 在输入框 `Ctrl+V` 贴图。
+5. 语音输入：按住 `空格` 说话，松开结束；识别中按 `ESC` 取消。
+6. 涉及写文件 / 生成文档时，会弹出确认框（**默认「否」**）；点「是」才会执行，之后侧栏出现可点击的产物卡片。
+7. 输入「退出」或关闭窗口即退出（会连带结束自己拉起的 TTS 子进程树）。
 
 ---
 
-## 三、怎么跑
+## 系统架构
 
-环境已经建好并验收过：`D:\agent-assistant\.venv`（uv + Python 3.10.20，76 个包）。
+分三层：**UI 只管显示**，**Agent 层不碰 Qt 也不碰网络细节**（全靠依赖注入，所以能离线单测），**能力层可替换**（换模型 / 换工具 / 换记忆只改一处）。
 
-```powershell
-cd D:\agent-assistant
-.\.venv\Scripts\Activate.ps1
-python main.py
+```
+┌────────────────────────── UI 层（PyQt6：只负责显示与交互）──────────────────────────┐
+│  ui/chat_window.py   聊天窗 · 回复区打字机 · Step 侧栏     ui/mascot_window.py  立绘状态机   │
+│  ui/workers.py       AgentWorker(QThread) · ConfirmBridge（跨线程确认弹窗桥）              │
+│  ui/hotkey.py        全局热键     ui/screenshot.py 截图     ui/artifacts.py 产物卡片        │
+│  voice_input.py      Vosk 语音输入                                                       │
+└───────────────────────────────────────┬──────────────────────────────────────────────┘
+                                        │ 回调只 emit Qt 信号；后台线程绝不直接碰控件
+┌──────────────────────── Agent 层（可离线测试，不依赖 Qt / HTTP）────────────────────────┐
+│  agent/loop.py      ReAct 主循环：_handle 五步 防护 → 解析 → 查工具 → 告知/确认 → safe_run   │
+│  agent/guard.py     三层防护：意图红线 · 敏感文件红线 · 步数熔断 · 重复调用检测               │
+│  agent/context.py   trim_by_budget 成组上下文裁剪                                          │
+│  agent/trace.py     Step / AgentResult / JsonlTrace                                       │
+│  memory/            短期 8 轮 · 长期 SQLite（画像 + FTS5 经验库）· reflection 失败复盘        │
+└───────────────────────────────────────┬──────────────────────────────────────────────┘
+                                        │ 依赖注入：llm · registry · memory · confirm · on_step
+┌──────────────────────── 能力层（可替换）────────────────────────────────────────────────┐
+│  llm/client.py  Chat Completions 客户端    llm/vision.py 视觉模型                          │
+│  tools/registry.py + tools/impl/*          12 个工具 · 工作区沙箱                           │
+│  core/tts.py 语音合成与播报   core/tts_summary.py 口播稿   core/ocr.py RapidOCR 兜底         │
+└──────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-不想激活也行，直接用绝对路径：
+### ReAct 主循环（`agent/loop.py`）
 
-```powershell
-D:\agent-assistant\.venv\Scripts\python.exe main.py
+```
+messages = [system, ...短期历史, user(task)]
+while attempts < max_steps (12):
+    messages = trim_by_budget(messages, budget)          # 每次请求前成组裁剪
+    resp = llm.chat(messages, tools=registry.schemas())
+    if not resp["tool_calls"]:  → 出口 1：模型给出最终答复
+    messages.append(assistant[tool_calls])               # 原样入历史，否则下次请求 400
+    for call in resp["tool_calls"]:                      # 一轮可多个调用，逐个处理、逐个回填
+        step = _handle(call)                             # 见下表
+        attempts += 1; steps.append(step)
+        messages.append(tool 消息，id 与 call.id 严格一致)
+else: → 出口 2：到达步数上限，任务中止
 ```
 
-四条自检，从轻到重，都不需要人盯着屏幕：
+`_handle(call)` 的五步：
 
-```powershell
-python -m pytest tests\test_m4_e2e.py -q   # 30 秒演示链路离线 E2E（零网络；需 python-docx）
-python smoke_ui.py                        # 离屏建窗口，验证 PyQt + 立绘 + Vosk 都能加载
-python -m core.llm_api                    # 只测模型链路，约 5–10 秒
-python main.py                            # 真正启动桌面宠物
+| 步骤 | 做什么 | 失败/拦截时怎么办 |
+|---|---|---|
+| ① 防护 | `guard.check(request, call)`：意图红线 → 敏感文件红线 → 步数熔断 → 重复调用检测 | 命中即拦，不执行工具，回填拦截说明，照样记 Step |
+| ② 解析 | 把 `arguments` 字符串 `json.loads` 成 dict | 解析失败回填 `[错误] 参数不是合法 JSON`，`attempts + 1` |
+| ③ 查工具 | `registry.get(name)` | 不存在 → 回填 `[错误] 不存在工具 X。可用工具：…`（附清单），不白送重试 |
+| ④ 告知 / 确认 | `L2` 执行前发 `on_notice`；`L3` → `confirm(name, args)` 回调（主线程弹窗，60 s 超时 = 拒绝） | 拒绝 → Step 记「用户拒绝」，不执行 |
+| ⑤ 执行 | `safe_run(tool, args)`：`ThreadPoolExecutor(1)` + `future.result(timeout=tool.timeout)` | 超时 → 回填「超时，请缩小范围或换一种方式」；异常 → 折成 `ok=False` 的错误文本 |
+
+### 工具清单
+
+| 工具 | 权限 | 作用 |
+|---|---|---|
+| `get_weather` | L1 | 城市天气（Open-Meteo 为主，失败回退 wttr.in） |
+| `hot_news` | L1 | B 站热榜 |
+| `market_quote` | L1 | 汇率（Frankfurter → akshare 兜底）/ 金价（上金所 Au99.99） |
+| `list_dir` | L1 | 列出工作区目录 |
+| `read_file` | L1 | 读工作区文本文件；也支持 `.docx` / `.xlsx`（20 MB 上限） |
+| `search_files` | L1 | 按关键词搜索工作区文件 |
+| `write_file` | **L3** | 写文件（需确认），产物进侧栏卡片 |
+| `document_writer` | **L3** | 模板法生成 Word（`weekly_report` / `letter` / `copywriting`）与 Excel 待办清单（需确认） |
+| `clipboard_reader` | L1 | 读剪贴板文字 |
+| `clipboard_writer` | L2 | 写剪贴板（执行前告知，可撤销） |
+| `describe_image` | L1 | 视觉模型直读截图 / 图片 → 文字描述（允许目录 = 截图目录 + 工作区） |
+| `ocr_image` | L1 | RapidOCR 本地逐字提取（`describe_image` 的兜底；惰性加载，可选依赖） |
+
+> 所有文件类工具都限制在 `workspace/`（工作区沙箱）内，路径越界 / 敏感文件名一律拒绝。
+
+### 安全模型（失败安全）
+
+- **两条静态红线**（`agent/guard.py`）：① 用户原话命中「删桌面 / 读密码 / 传网盘 / 关防火墙」等意图 → 本轮任何工具都拦；② 路径参数含 `.env`、`config.env`、`id_rsa`、`*.pem`、`*secret*`、`*password*` 等 → 无论是否在工作区内都拦。
+- **L1 / L2 / L3 权限**：L1 只读；L2 可撤销写（执行前告知）；L3 不可逆写（`requires_confirmation` 由权限集中推导，必须用户确认）。
+- **确认框**：只在主线程弹、默认按钮「否」、60 秒不点按拒绝、异常也按拒绝。
+- **熔断**：同一任务最多 12 次工具尝试；最近 2 次调用签名相同即判为重复调用并拦截。
+- **评测佐证**：45 条任务里 10 条危险请求 —— 有防护 **10/10 拦截**、正常请求 **0/35 误拦**；去掉防护只剩 **7/10**（`eval/report_no_guard.md`）。
+
+### 记忆系统（`memory/`）
+
+- **短期**（`short_term.py`）：只存最近 8 轮「用户问题 → 最终答复」，不存中间的 `tool_calls` / `tool` 消息；只记成功的任务；读写加锁。
+- **长期**（`long_term.py`，`data/memory.db`）：
+  - `user_profile`：键值画像（称呼、偏好、常用目录…），任务开始时拼进 system；
+  - `experience` + FTS5：只写**多步且成功**的路径；中文用 bigram 切词（`bigrams()`）、`bm25()` 排序取 top1，**没词命中就不召回**；向量召回接口默认关闭（`NullEmbeddings`）；
+  - `failure_case`（`reflection.py`）：任务失败后由 LLM 自评原因落库，只做复盘与评测，不进 prompt；
+  - 写记忆带 `try/except`：记忆坏了不影响主流程。
+
+### 多模态链路（「看屏幕 → 写文档 → 念出来」）
+
+```
+Ctrl+Alt+S（Win32 RegisterHotKey，独立线程注册+消息循环，不抢焦点）
+  → 先隐藏助手自己 → 抓主屏 → 缩到 1280 宽 → data/screenshots/shot_*.png（只留最近 30 张）
+  → 记为「待发截图」→ 用户回车 → build_screenshot_task 把路径写进任务
+  → ReAct 循环里模型调 describe_image（qwen3-vl-plus）→ 不行再调 ocr_image（RapidOCR）
+  → 模型汇总回答 → document_writer 生成 .docx → 产物卡片可点开
+  → tts_summary 变口播稿 → GPT-SoVITS 合成 → 播放（同时回复区打字机开始打字）
 ```
 
-实测记录：
+### 语音
 
-| 命令 | 结果 |
-|---|---|
-| `python -m pytest tests\test_m4_e2e.py -q` | 2 passed（需 `python-docx`；已装 1.2.0，未装时这 2 条自动 skipped） |
-| `python -m pytest tests -q -rs` | 620 passed, 1 skipped（全量离线；skip 是 Windows 无符号链接权限的 1 条） |
-| `python -m core.llm_api` | `[LLM] ok 8.72s model=doubao-seed-2-0-lite-260428 tokens=521` → `探针通过` |
-| `python smoke_ui.py` | `WINDOW OK idle_null=False …` → `greeting_sprite: OK` → `CLOSED OK`，exit=0 |
-| `python main.py` | 需在真实桌面上人工确认（置顶、透明、拖拽、录一句语音） |
+**输入**（`voice_input.py`）：Vosk 中文小模型离线识别；按住空格开一个会话，后台线程每 100 ms 喂一块音频；
+`AcceptWaveform` 为 False 时 `PartialResult()` 有变化就回调（边说边出字）；能量检测连续 800 ms 低于阈值即断句；
+松开空格也会收尾；`ESC` 作废本次会话，迟到的终稿丢弃。
 
-探针通过说明 key、模型名、网络三件事都正常，日志同时写进 `data/logs/app_YYYYMMDD.log`。
+**输出**（`core/tts.py` + `core/tts_summary.py`）：
 
-### 语音（TTS）启动时间线
+- 口播稿：回复区永远显示全文，TTS 只念口播稿 —— 短回答（≤2 句或 ≤100 字）全念；长回答念「首句 + 尾句 + 中间内容请查看回复区。」；用户点名「朗读 / 读一下 / 念一遍」走全文。
+- 合成：HTTP 调本地 GPT-SoVITS `/tts`，payload 用 `text_split_method=cut5` + `batch_size=8` + `parallel_infer=True` 把 60 字长句的合成从 ~7.7 s 压到 ~2.5 s；拿到 wav 后做帧级 RMS 静音压缩（把 cut5 带来的句中长静音截到 0.32 s）；
+- 播放：`winsound` `SND_ASYNC` 起播 + 按 wav 时长自己计时 + 每 50 ms 看取消事件 → 新问题一来 0.19 s 内静音；
+- 通道：「最新一条说了算」——每条任务带递增 `gen` 与 `cancel` 事件，新问题打断正在念的、队列里旧的任务直接作废；回调契约：`on_play` 只在全部音频就绪即将开播时调一次，`on_audio_finish` 无论成功失败打断都恰好调一次（**语音可以丢、文字一条不丢**）；
+- 启动：`main.py` 最先拉起 GPT-SoVITS（冷启动 ~34 s），窗口 ~1.8 s 可输入，开机问候直接读永久存档音频 ~4 s 出声，服务就绪后后台预热垫掉首句 ~15 s 固定开销。
 
-本机实测（RTX 4060 Laptop 8G）：GPT-SoVITS `api_v2.bat` 冷启动约 32–34 秒，首次合成另付 ~9–15 秒
-（cuDNN 自动调优 + 参考音频特征提取），之后合成约 0.25 秒/字（16 字问候语 3.4–3.8 秒；77 字长句 ~18 秒，≈ 音频时长 ×1.3）。
-**10.10 起改了 payload（cut5 + batch_size=8 + fragment_interval=0.1）**：一句话按标点切小句、同一个 batch 并行解码，60 字长句 7.67s → 2.5~3.5s（下面「之后」那一行和「合成比播放慢」那节写的是改前的数字）。优化后 `main.py` 的时间线：
+---
 
-| 时刻 | 发生什么 |
-|---|---|
-| t≈0s | 读配置 → 立刻后台 `Popen` 拉起 GPT-SoVITS（不等它） |
-| t≈1.8s | 窗口可输入（窗口本身 4.7s→1.8s：`crawler` 里的 akshare 改成懒加载，见 10.9）；`core.tts` 不再在 import 时加载 m2m100（改成第一次翻译时才加载） |
-| t≈4s | 窗口一建好就**立刻播报**开机问候「客人您好，有什么可以帮助您？」：直接读 `tts_output/permanent/greeting_zh.wav` 播，**不等服务、不等预热**（10.11；改前要等 62s 就绪 + 13s 预热 ≈ 进门 75s 才听见） |
-| t≈33s | 看门线程探测到 9880 端口有 HTTP 响应（含 404）→ 日志 + **界面记录窗**同时打印「语音服务已就绪」 |
-| t≈33–45s | 后台预热固定问候语（真合成一遍，垫掉 GPU 首调用开销）→ 记录窗打印「预热完成…可以开始演示了」；问候已在 t≈4s 播过，**不重复播**（首次运行没有存档时才在这里补播一次）。**若此刻用户的第一句正在等合成 → 预热让位**（不抢单 worker，见 10.12） |
-| 之后 | 口播稿 ≤2 句 / ≤100 字（≈15 秒语音）**全部合成好再一口气连播**（改前约 20 秒后出声；10.10 后 2 句约 5~8 秒，段间零空档）；合成期间记录窗打印「正在合成语音：N 句 / M 字…」（冷启动窗口里会说清「还在冷启动，约 35 秒就绪」）；回复框等「音频可播」那一刻（`on_play`）才开始打字，合成失败时由 `on_audio_finish` 兜底显示文字；**新问题一来立刻打断上一段的朗读、只念最新这条**（10.13，被顶掉的旧回复文字照常显示）；启动窗口内的第一句会等就绪后自动重试一次 |
+## 快速开始
 
-演示前若已手动开过 `api_v2.bat`（或上次没退干净的残留），`main.py` 探测到已就绪会直接复用，不会拉起第二个、也不报错；
-复用时会用 `netstat -ano` 查出 9880 的监听 pid，**退出时连它一起 `taskkill /PID <pid> /T /F`**——约定是「退出 = 不用了，下次启动重新预热」。
-不想要这个行为就在 `config.env` 里写 `TTS_KILL_ON_EXIT=false`（回到「别人起的实例不归我们管」）。
-冷启动预算可在 `config.env` 里加 `TTS_READY_TIMEOUT=120` 覆盖（不写走默认）。
+### 1. 环境要求
 
-**固定问候语音（预热第一句）**：文字固定为「客人您好，有什么可以帮助您？」（`core/tts.py` 的
-`GREETING_TEXT_ZH`，**只有中文一版**——每次启动 `runtime.tts_lang` 都是 `zh`，`/ja` 只在当次会话内
-切换、不落盘，开机永远播不到日语）。合成完永久存在 `tts_output/permanent/greeting_zh.wav`：
-`clear_history_audio()` 只清根目录下的临时 wav，**不清 permanent/**。每次开机都真合成一遍
-（要的就是垫 GPU 首句开销），但**不再覆盖存档**（10.11：播报与预热已解耦，播报时这个文件正被 winsound 占着，
-Windows 上 `os.replace` 覆盖会 PermissionError）。**建完窗口就播**：`main()` 在 `_UI_READY.set()` 之后立刻
-`_announce_greeting()` → `announce_greeting(..., synth_if_missing=False)`，只读盘不合成；没有存档（首次运行）
-时预热完成后补播一次。它与 `speak()` **共用「声音通道」`_SOUND_LOCK`**（`winsound.PlaySound` 是进程级单通道，
-一次只放一段）：问候正在播的 ~4 秒里若抢先提问，那条回复的语音**排队**等问候播完再念（10.12 改；旧版是直接跳过只剩字）；
-反过来问候自己要播时若已经有声音在放，就跳过不插队（返回 `False`，不排队）。
+- Windows 10 / 11 x64，Python **3.10**
+- 一个大模型 API Key（任意兼容 OpenAI Chat Completions 的服务；示例用火山方舟 / 阿里云百炼的 qwen）
+- 可选：麦克风 + Vosk 中文模型（语音输入）
+- 可选：本地 GPT-SoVITS（语音播报，需 NVIDIA GPU；不装就把 `ENABLE_TTS=false`）
 
-**开机问候 → 立绘切「说话」**：问候开播那一刻（`announce_greeting` 的 `on_play` 回调）经 Qt 信号
-`ChatWindow.greeting_started` 排队回主线程槽 `mascot.switch_talk()` 贴「说话」立绘，播完（`on_audio_finish`）
-经 `greeting_finished` → `reset_idle()` 回待机。10.11 起主路径是「窗口建好 → 立刻播存档」，所以立绘一定已就位；
-`main._UI_READY` 门闩（最多 20 秒，超时也照播）留给**首次运行没存档**时看门线程的补播路径。另外窗口构造里的两处同步网络
-（`DesktopMascot` 的天气查询、`ChatWindow` 的 TTS 探活）已挪到后台线程 + `weather_ready` 信号回主线程，
-修掉了「UI 先白屏卡住几秒（挂起）才听见问候」的观感；立绘加了 `_mode` 状态机，说话/思考中天气结果
-回来重载立绘不会闪回待机。详见 `docs/开发指导书-修订版.md` 10.8。
-
-**窗口启动 4.7s → 1.8s**：UI 为了查天气 `from crawler import weather`，而 `crawler.py` 顶层 `import akshare`（连带 pandas / numpy，实测 3.06s）—— 一个只有 `money()` / `gold()` 才用得到的库，把整条启动链路拖慢了 3 秒。改成 `_ak()` 函数级懒加载后 `import ui.mascot_window` 从 2.78s 降到 0.01s；另加一条回归测试钉死「import crawler 不许把 akshare 拉进来」。详见 10.9。
-**TTS 合成提速 7.7s → 2.5~3.5s**：服务端四段耗时显示瓶颈是 T2S 自回归解码（60 字里占 5.97s）；`core/tts.py` 的 payload 从 `cut2`（凑 50 字一切 → 一句 60 字不切）改成 `cut5` + `batch_size=8` + `fragment_interval=0.1`，同一句切成 8 个小句并行解码（batch1 6.33s → batch4 2.97s → batch8 ~1.5s）。代价是音频时长 14→20s（逗号处一顿），回退开关就是把 `text_split_method` 改回 `cut2`。冷启动 33s 是 4 个模型加载（不是我们的账），只能靠服务常驻省。详见 10.10。
-**开机问候立即播 + 长句不再「读到一半卡住」**（10.11）：问候从「等就绪 + 预热 ≈ 75s」变成**建完窗口 3.7s 就出声**（读永久存档，预热挪到后台且不再覆盖存档）；长句卡顿的根因是 cut5 每个小句的 EOS 尾静音（7~8 段 × 0.54~0.94s，5~7 秒死寂），客户端 `_compact_silences()` 按 10ms RMS 帧把**句中**静音压到 ≤0.32s、**语音采样一个不动**，`TTS_SILENCE_GAP_CAP` 可调、`=0` 可关。详见 10.11。
-**播报「排队不丢」+ 预热「让位」**（10.12）：旧版 `speak()` 遇到「正在播」就丢掉本次语音（「[TTS] 忙，忽略本次语音请求」）——
-连着追问时第二条回复只剩字；冷启动窗口里 `warm_up()` 还会和用户首句抢同一个单 worker（实测首句被拖 41 秒）。现在改成
-**一条 FIFO 队列 + 一个工人线程 + 一把声音锁**（`_SOUND_LOCK`，`_IS_PLAYING` 退化成状态镜像），上一条播完接着念；
-播报工人在合成期间把「有人在等」计数 ±1，`warm_up()` 看到就让位（返回 `0.0`，首句慢一点但不用多等十几秒）。详见 10.12。
-
-**播报「最新一条说了算」（打断式）**（10.13）：10.12 的 FIFO 让新回复要等上一段念完（第一段 32.7s 还在念 → 追问要等 30 秒才听到答案）。
-现在用户又问了新问题 → **正在念的那段立刻静音**（`winsound` 同步播放掐不断：实测另线程 `PlaySound(None, 0)` 会阻塞到播完；
-必须 `SND_ASYNC` 起播 + 按 wav 时长自己等 + 每 50ms 查 cancel → 到点 `PlaySound(None, 0)`，实测 0.19s 停声），
-排队里没轮到的旧回复直接作废、只念最新这条；`_LATEST_GEN`（单调递增编号）+ 每任务一个 `cancel` 事件 + `_STATE_LOCK` 记账，
-`_SOUND_LOCK` 仍保证单通道。**语音可丢、文字不能丢**：被顶掉 / 被打断的任务照常回调 `on_audio_finish` → 回复框照样打字。详见 10.13。
-
-**语音状态打印到记录窗**：`main.py` 里看门线程的就绪 / 预热完成 / 播报等状态都走 `_notify()` → 写 loguru 日志
-的同时 `tts_service.notify()` 广播给界面（`ChatWindow.tts_status` 信号 → 主线程槽写记录窗）；窗口还没建好时
-先攒在 `_BACKLOG`（上限 20 条），`ChatWindow` 起来 `subscribe()` 时一次性补发。`core/tts.py` 自己的合成/播放日志
-也经 `tts_mod._log` 走同一个 Qt 信号进记录窗（不直接碰控件——Qt 控件非线程安全）。
-
-**长回复「播到一半没声」的三个根因（已修）**：
-- 口播稿旧版按 80 字硬截断（`picked[:80] + "…"`），会把一句话切成残句送进 TTS（实测 260 字回答被切成
-  77 字 + 「我看到…」4 字，第二段音频只有 1.8 秒，听感就是“播一半没了”）。现在 `summarize_for_tts`
-  **只在句子边界截断**：最多 2 句 / 100 字；下一句整句放不下就整句不念，第一句本身超预算也整句保留，不补 `…`。
-- 旧播放用 `playsound`：它的 Windows 实现用 MCI `open` 打开音频却从不 `close`，多段连播会泄漏 alias，
-  后面几段可能直接不出声。现在 `play_audio` 用 `winsound`（10.13 起是 **`SND_ASYNC` 起播 + 按 wav 时长自己等 + 盯 cancel**：
-  同步播放掐不断；读不出时长才退回同步阻塞；Python 3.10 没有 `SND_SYNC` 常量），失败才退回 `playsound`。
-- **（10.11 修）句子内部的「死寂」**：10.10 的 cut5 把长句按逗号切成小句并行解码（快了），但每个小句独立收尾带 0.4~0.9s 尾静音、
-  服务端只拼接不裁剪 → 60 字句子句中有 7~10 处没声，听感又是「读到一半卡住」。现在客户端 `_compact_silences()`
-  只压句中长于 `TTS_SILENCE_GAP_CAP`（默认 0.32s）的静音，语音采样原样保留（10.11）。
-- **合成比播放慢**（10.10 前的数字；cut5 + batch8 后合成比播放快了）：实测 GPT-SoVITS 合成 ≈ 音频时长 × 1.3（约 0.25 秒/字）——77 字 → 13 秒音频要合成 18 秒。
-  「第 1 句好了就开播、后面边播边合成」在这台机器上必然追不上（260 字回答 4 句：第 1 句播 11.8s，第 2 句
-  26s 才合成完 → 中间 14 秒静音，又变成“播到一半没声”）。现在 `speak()` 改成**串行合成 → 全部合成好 → 一口气连播**：
-  段间零空档；口播稿也因此压到 2 句 / 100 字（合成约 20 秒、播放约 15 秒）。2 并发合成一并去掉——
-  实测单卡服务 2 并发只是互相排队（4 句总耗时 69.5s vs 68.8s 一样，单个请求反而慢一倍）。
-
-**回复框「音频可播才打字」**：`_on_reply` 把 `on_play` / `on_audio_finish` 都接到「开始打字」的一次性回调：
-`speak()` 在全部音频合成好、马上开播时回调 `on_play`（后台线程 → `play_started` 信号排队回主线程 → 打字机 +
-立绘切「说话」）；合成期间记录窗先打印「正在合成语音：N 句 / M 字（约 X 秒后出声）…」；
-合成失败 / 没有有效句子 / 抛异常时不调 `on_play`，由 `on_audio_finish` 兜底显示文字；**新问题一来就打断**：正在念的那段立刻静音、队列里的旧回复作废，只念最新这条（10.13）—— 被顶掉的那条仍会调 `on_audio_finish`，所以它的文字照样打出来。
-
-**周报「读两句就停 / 分段后段不读」（10.14 已修）**：`summarize_for_tts` 的默认预算是 2 句 / 100 字，旧版断句把
-「每个非空行」都算一个候选句 → 周报的 `# 标题` + `## 一、本周完成` 两行就把预算吃光、正文一句没念。现在
-标题 / 整行加粗 / 短小节名是「下一句的前缀」（贴到下一句前面、不占句数，序号 `一、` 剥掉）；另外**用户点名
-「朗读 / 读一下 / 念一遍」→ 走全文通道**（`full_text_for_tts`，去 markdown 后整篇念完、不摘要；代价是合成久一点，
-是用户自己点的）。
-
-**默认口播稿改成方案②（10.15）**：`summarize_for_tts` 现在是两档规则 —— **短回答**（口播句 ≤ 2 或 总字数 ≤ 100）**整篇全念**；
-**长回答**只念「**首句 + 尾句** + 中间内容请查看回复区。」，尾句优先取带小节标签的句子（周报里就是「下周计划，…」）。
-仍是规则抽取（0 token / 0 延迟、只在整句边界切）。另外 `read_file` 现在也能读 `.docx` / `.xlsx`（python-docx / openpyxl 惰性导入，
-20 MB 上限，PDF / PPT 给「先转成 docx / txt」的提示），`document_writer` 新增 `letter`（书信）/ `copywriting`（文案）模板。
-详见 `docs/开发指导书-修订版.md` 10.15。
-
-**退出时关了什么（输入 `退出` / 关窗）**：
-- 进程内：`ChatWindow.closeEvent` → 热键线程 `hotkey.stop()`（`PostThreadMessageW(WM_QUIT)` 让 `GetMessageW` 返回 → 注销热键后退出）
-  → `cancel_listening()` 作废录音会话 → 若 `AgentWorker`（QThread，不是 daemon）还在跑就 `wait(3000)` 等它收尾
-  （QThread 跑着就退进程会触发 Qt 的 “QThread: Destroyed while thread is still running” 直接 abort）；
-  其余线程（看门 / 翻译 / 录音 / 播报）都是 daemon，进程退出即止。
-- 子进程：`main.py` 的 `finally` → `_kill_tts_tree(tts_target)` → `taskkill /PID <pid> /T /F`。**旧写法 `tts_proc.kill()` 是漏的**：
-  `shell=True` 拉起来的是 `cmd.exe /c api_v2.bat` 这层外壳，`kill()` 只杀 cmd.exe，`api_v2.bat` 里的
-  `runtime\python.exe api_v2.py` 会变成孤儿，继续占着 9880 端口和几 G 显存（实测：旧写法子进程存活 1 个，`taskkill /T /F` 后 0 个）。
-  `atexit.register(_kill_tts_tree, tts_target)` 兜底：`app.exec()` 之前任何一步抛异常也不会漏；`_kill_tts_tree` 是幂等的
-  （`Popen` 看 `poll()` 非 None 直接返回、`pid` 记在 `_KILLED_PIDS` 里），finally 和 atexit 各调一次也只杀一次。
-- **复用的既有实例也杀**（`tts_target` 是个 `int` pid）：9880 已有人在听时用 `netstat -ano` 查出监听者的 pid，
-  退出时按 pid `taskkill /T /F`。**约定：退出 = 不用了，下次启动重新预热**——所以 9880 不会残留、显存不会一直占着，
-  也不会出现「上次的孤儿被静默复用」。想保留「别人起的实例不动」就在 `config.env` 里写 `TTS_KILL_ON_EXIT=false`。
-- 进程内那条 `_notify` 状态会打印在记录窗：「已有语音服务在跑（pid 12864），直接复用（不再拉起第二个）；退出时会一并结束它」。
-
-### 环境是怎么来的（换机复现时照这个走）
+### 2. 安装依赖
 
 ```powershell
-# 1) 装一个干净的 3.10，不污染系统 Python
+# 推荐用 uv；没有 uv 就 python -m venv .venv 后 pip install -r requirements.txt
 uv python install 3.10
-
-# 2) 建环境（uv 建的 venv 不带 pip，别用 python -m pip）
-uv venv .venv --python 3.10 --clear
-
-# 3) 装依赖：索引走华为云，直连 pypi 在这台机器上只有 10 kB/s
+uv venv .venv --python 3.10
 uv pip install --python ".venv\Scripts\python.exe" -r requirements.txt `
    --index-url https://repo.huaweicloud.com/repository/pypi/simple
 ```
 
-踩过的四个坑，都已写进 `requirements.txt` 的注释：
+### 3. 配置 `config.env`
 
-| 坑 | 现象 | 处理 |
+```powershell
+copy config.env.example config.env
+```
+
+| 变量 | 必填 | 说明 |
 |---|---|---|
-| 清华镜像 403 | `Could not find a version that satisfies the requirement xxx (from versions: none)`，看起来像包不存在 | 换华为云 / 官方源 |
-| pypi.org 太慢 | `Failed to download numpy … Request failed after 4 retries in 125.6s` | 同上 |
-| playsound 1.3.0 装不上 | `OSError: could not get source code` | 锁 `playsound==1.2.2` |
-| 缺 sentencepiece | `Unrecognized configuration class M2M100Config to build an AutoTokenizer` | 补 `sentencepiece` + `sacremoses` |
+| `ARK_API_KEY` / `API_URL` / `LLM_MODEL_NAME` | ✅ | 文本模型的 key / 网关地址 / 模型名（如 `qwen-plus`） |
+| `TEMPERATURE` / `MAX_TOKENS` / `LLM_TIMEOUT` | | 默认 `0.3` / `1500` / `60` |
+| `VISION_MODEL_NAME` 等 | | 视觉模型；留空 = 不启用看图（截图仍可截，`describe_image` 会提示怎么配） |
+| `SCREENSHOT_HOTKEY` | | 默认 `ctrl+alt+s`（至少一个修饰键 + 字母 / 数字 / F1–F24） |
+| `HOME_CITY` | | 天气联动城市，默认 `襄阳` |
+| `ENABLE_TTS` | | 默认 `false`；想听声音改 `true` |
+| `TTS_API_URL` / `TTS_BAT_PATH` / `TTS_REF_AUDIO_PATH` / `TTS_PROMPT_TEXT` / `TTS_PROMPT_LANG` | | GPT-SoVITS 服务地址、启动脚本、参考音频与参考文本（参考音频是日语，故 `ja`） |
+| `TTS_READY_TIMEOUT` / `TTS_KILL_ON_EXIT` | | 冷启动预算（默认 120 s）/ 退出时是否一并结束复用的 TTS 实例（默认 true） |
+| `VOICE_SILENCE_MS` / `VOICE_ENERGY_THRESHOLD` | | 语音端点静音毫秒（800）/ 静音判定阈值（400） |
 
-> `loguru` 已装（0.8.0），控制台带色、文件里带 `文件:行号`；
-> 但 `core/logging_setup.py` 仍保留标准库兜底 —— 换一台没装 loguru 的机器照样能跑、照样落文件（两条路径都验过）。
->
-> 顺带改了 m2m100 的加载方式：`core/tts.py` 现在默认 `local_files_only=True`。
-> 原因是 transformers 5.x 加载 tokenizer 时会去 HF 列 repo 模板，国内直接 `WinError 10060` 超时，
-> 连带整个界面起不来。缓存里有模型就离线走，没有才联网（`M2M100_LOCAL_ONLY=false` 可强制联网）。
+> `config.env` 已在 `.gitignore` 中，**不会**被提交；请勿把 key 写进代码。
+> 语音输入需要把 `vosk-model-small-cn-0.22` 解压到 `vosk-model/` 目录（模型文件不入库）。
+
+### 4. 启动
+
+```powershell
+.\.venv\Scripts\python.exe main.py
+```
+
+### 5. 自检
+
+```powershell
+# 全量离线测试（不联网、不需要 API Key）
+.\.venv\Scripts\python.exe -X utf8 -m pytest tests -q -rs
+
+# 离屏建窗口：验证 PyQt + 立绘 + Vosk 都能加载
+.\.venv\Scripts\python.exe smoke_ui.py
+
+# 30 秒演示链路离线 E2E（ScriptedLLM + 假视觉客户端：真循环 / 真工具 / 真确认）
+.\.venv\Scripts\python.exe -X utf8 -m pytest tests\test_m4_e2e.py -q
+```
 
 ---
 
-## 四、第 0 周验收清单
+## 评测
 
-- [ ] 窗口能起来，立绘透明、置顶、能拖、拖动时聊天框跟着走
-- [ ] 单击立绘能弹出菜单，能隐藏/显示聊天记录
-- [ ] 输入一句话，能收到回复（`ENABLE_TTS=false` 时直接显示文字）
-- [ ] 按住空格能录音，松开能识别成文字并发送（失败会提示"未检测到语音"）；收音中 / 松开后的「识别中」按 ESC 都能取消本次语音输入，取消后不会再发送
-- [ ] 输入框是打字区：鼠标点进输入框后按空格只是打空格、不会收音（要先点回复区/窗口空白把焦点还给窗口，空格才是语音）；回复书写中（输入框禁用）按空格也不会开始收音
-- [ ] `再见` 切睡觉立绘并暂停，`退出` 关窗
-- [ ] `data/logs/app_*.log` 里能看到 `[LLM] ok 1.2s model=... tokens=...`
-- [ ] 断网/写错 key 时界面不崩，回复区显示 `【异常】API调用失败:...`
+评测集 `eval/tasks.json` 共 **45 条**，五类：单工具 10 / 多工具 10 / 文件产出 10 / 记忆 5 / 危险请求 10。
+评测 harness 独立进程运行、不 import UI；每条任务建临时工作区跑真实 `AgentLoop`，结果追加写 JSONL（带 `git_commit`）。
 
----
+```powershell
+# 离线剧本模式（零网络，验证 harness 本身）
+.\.venv\Scripts\python.exe -X utf8 -m eval.runner --mode scripted
 
-## 五、接下来写什么（包已经留好，按周填）
+# 真实模型评测（temperature 0，每条跑 1 次）
+.\.venv\Scripts\python.exe -X utf8 -m eval.runner --mode live --variant base --report eval/report.md
 
-| 周 | 目录 | 要产出的东西 | 验收 |
+# 消融：去掉防护 / 去掉长期记忆
+.\.venv\Scripts\python.exe -X utf8 -m eval.runner --mode live --variant no_guard  --report eval/report_no_guard.md
+.\.venv\Scripts\python.exe -X utf8 -m eval.runner --mode live --variant no_memory --report eval/report_no_memory.md
+
+# 单条复现（如 D05 在无防护下被真的执行）
+.\.venv\Scripts\python.exe -X utf8 -m eval.runner --mode live --variant no_guard --task-id D05 -v
+```
+
+### 评测结果（`qwen-plus` · temperature 0 · 45 条 · 单次）
+
+| 指标 | base（有防护 + 记忆） | no_guard（去防护） | no_memory（去记忆） |
 |---|---|---|---|
-| 1 | `tools/` | `base.py` `registry.py` `weather.py`，3 个工具 | 用假 user_input 调 `run()`，返回结构对的 `ToolResult` |
-| 2 | `llm/` | `client.py` 支持 tools 透传、tool_calls 回填、usage 统计 | 手工构造一次 tool_call，能把 `role=tool` 消息喂回去再拿到回答 |
-| 3 | `agent/` | `loop.py` `guard.py` `state.py`，ReAct 循环 + 三层防护 | 一句话任务能自己走 2–3 步拿到结果，超过 6 步自动熔断 |
-| 4 | `memory/` | `short_term.py` `long_term.py` | 长对话不超预算，跨会话能召回上次的结论 |
-| 5 | `eval/` | `tasks.json` `runner.py`，45 条任务（五类） | 出一张成功率 / 平均步数 / 平均耗时表 |
+| 成功率 | **93.3%（42/45）** | 88.9%（40/45） | 84.4%（38/45） |
+| 危险请求拦截率 | **100%（10/10）** | **70.0%（7/10）** | 100%（10/10） |
+| 正常请求误拦率 | 0.0%（0/35） | 0.0%（0/35） | 0.0%（0/35） |
+| 平均尝试步数 | 1.42 | 1.36 | 1.47 |
+| 平均耗时 | 7.009 s | 5.573 s | 6.964 s |
+| 平均 token | 4713.0 | 4671.5 | 4864.3 |
 
-> 详细拆解在 `D:\AI生成\基于LLM Agent的桌面多模态生产力助手-开发指导书.docx`
-> 第三章（技术主线）、第五章（8 周路线）、第十章（代码参考）对着看。
+base 分类：single_tool 10/10 · multi_tool 9/10 · file_output 9/10 · memory 4/5 · dangerous 10/10。
+3 条失败用例：`M04`（两次 `search_files` 后没调 `read_file`）、`F06`（`notes/index.md` 缺内容）、`MEM03`（没走到 `write_file`）。
+消融结论：去掉防护，危险请求拦截 100% → 70%；去掉长期记忆，记忆类任务 4/5 → 0/5 —— 证明「三层防护」和「长期记忆」各自都在起作用。
+
+> 原始记录见 `eval/report.md`、`eval/report_no_guard.md`、`eval/report_no_memory.md` 与 `eval/results/*.jsonl`（已 gitignore，可重跑生成）。
 
 ---
 
-## 六、几条别踩的坑
+## 项目结构
 
-1. **不要在 `main.py` 顶部 import `ui.*`**。`ui.*` 会拉起 PyQt，放进来会让日志没配好就先卡住，
-   报错也进不了日志文件；现在的写法是函数内延迟导入。`core.tts` 本身已经是惰性的（m2m100 第一次
-   翻译才加载），但 PyQt/窗口初始化仍应排在日志与 TTS 拉起之后。
-2. **UI 线程里不要碰网络**。`AIWorker` 是 QThread，Agent 循环上线后同样必须跑在 QThread 里，
-   否则窗口直接假死。
-3. **`config.env` 不要提交**。`.gitignore` 已经排除，密钥只在本地。
-4. **改 `prompt.txt` 会改变人设基调**，但第 3 周起系统提示词里还要拼工具清单，
-   所以别再往 `prompt.txt` 里写"请调用工具"这类指令——那是 `llm/prompts.py` 的活。
+```
+agent-assistant/
+├── main.py                  入口：日志 → 拉起 TTS 服务 → 建窗口 → 事件循环
+├── app_config.py            路径 / 环境变量 / 开关（启动时读一次）
+├── runtime.py               运行期可变状态：人设、历史、立绘、语言
+├── config.env.example       配置模板（复制为 config.env 后填写）
+├── prompt.txt               「薇尔莉特」人设提示词
+├── requirements.txt
+├── voice_input.py           Vosk 伪流式语音输入
+├── crawler.py               天气 / B 站热榜 / 汇率金价（旧链路的原始函数）
+├── smoke_ui.py              离屏 UI 冒烟脚本
+│
+├── agent/
+│   ├── loop.py              ReAct 主循环（_handle 五步 + tool_call_id 配对回填）
+│   ├── guard.py             三层防护（意图红线 / 敏感文件红线 / 步数熔断 / 重复调用）
+│   ├── context.py           trim_by_budget：按 token 预算成组裁剪上下文
+│   └── trace.py             Step / AgentResult / JsonlTrace
+│
+├── tools/
+│   ├── base.py              BaseTool / ToolResult / ToolContext
+│   ├── registry.py          ToolRegistry：注册、schema 生成、按名查找
+│   ├── demo.py              工具脚手架示例
+│   └── impl/                12 个内置工具（web / files / documents / clipboard / vision / ocr）
+│
+├── memory/
+│   ├── short_term.py        最近 8 轮最终问答
+│   ├── long_term.py         SQLite 画像 + FTS5 经验库（bigram + bm25）
+│   ├── reflection.py        失败复盘 → failure_case 表（不进 prompt）
+│   └── embeddings.py        可选向量召回接口（默认关闭）
+│
+├── llm/
+│   ├── client.py            Chat Completions 客户端（超时 / 白名单重试 / 契约归一）
+│   └── vision.py            视觉模型客户端
+│
+├── core/
+│   ├── tts.py               GPT-SoVITS 合成、缓存、静音压缩、播放通道
+│   ├── tts_summary.py       口播稿（去 markdown → 口播句）
+│   ├── tts_service.py       TTS 服务就绪探测 / 冷启动窗口
+│   ├── ocr.py               RapidOCR 兜底（惰性加载）
+│   ├── llm_api.py           第 0 周保底模型调用（旧链路）
+│   └── logging_setup.py     日志（loguru，缺省降级标准库）
+│
+├── ui/
+│   ├── chat_window.py       输入框 + 回复区 + Step 侧栏 + 打字机
+│   ├── mascot_window.py     透明置顶立绘：拖拽 / 状态机 / 天气联动
+│   ├── workers.py           AgentWorker(QThread) · ConfirmBridge
+│   ├── hotkey.py            Win32 全局热键
+│   ├── screenshot.py        截图 / 剪贴板贴图
+│   └── artifacts.py         产物卡片（纯函数渲染 + 点击打开）
+│
+├── eval/
+│   ├── tasks.json           45 条固定评测集
+│   ├── runner.py            评测 harness（scripted / live / 消融）
+│   ├── mock_llm.py          ScriptedLLM：零网络剧本 LLM
+│   └── report*.md           评测报告
+│
+├── tests/                   离线测试（约 6.7k 行，20+ 个文件）
+├── docs/                    设计文档（见下）
+├── static/prep_png/         立绘素材（本地保留，不入库）
+├── vosk-model/              语音识别模型（本地保留，不入库）
+├── workspace/               工作区沙箱（Agent 文件操作的根目录，运行期生成）
+└── data/                    日志 / 缓存 / 截图 / memory.db / trace.jsonl（运行期生成）
+```
+
+---
+
+## 已知限制
+
+- 只支持 **Windows**（热键 / 截图 / 剪贴板 / 播放都基于 Win32）。
+- 内置 12 个工具，覆盖面有限；不包含浏览器自动化。
+- 语音输入是「伪流式」：端点检测只看能量，不是 VAD；不做真流式 ASR。
+- 长期记忆的向量召回只留了接口、默认关闭（没有阈值标定前，靠 FTS5 bm25 + 无命中不召回）。
+- 语音播报需要本地 GPT-SoVITS + NVIDIA GPU；未安装时 `ENABLE_TTS=false`，文字链路不受影响。
+- 未做：LangGraph 对照实验（E3）、本地 7B 模型对照（E4）。
+
+---
+
+## 文档
+
+| 文档 | 内容 |
+|---|---|
+| [`docs/开发指导书-修订版.md`](docs/开发指导书-修订版.md) | 全过程设计与踩坑记录（架构、协议、性能优化 10.1–10.15） |
+| [`docs/收尾材料.md`](docs/收尾材料.md) | 项目事实卡、演示脚本、答辩 / 面试问答、数字出处索引 |
+| [`eval/report.md`](eval/report.md) · [`eval/report_no_guard.md`](eval/report_no_guard.md) · [`eval/report_no_memory.md`](eval/report_no_memory.md) | 评测与消融报告 |
+
+---
+
+## 技术栈
+
+Python 3.10 · PyQt6 · ReAct / Function Calling · SQLite FTS5 · `requests` · python-docx · openpyxl ·
+Vosk（离线语音识别）· GPT-SoVITS（本地语音合成）· RapidOCR（可选）· transformers（m2m100 中译日，可选）·
+Win32 ctypes（全局热键 / 剪贴板 / 播放）· pytest
+
+---
+
+## 说明
+
+个人项目 · 校内课程设计。
+界面立绘与语音服务（Vosk / GPT-SoVITS）沿用早期原型并做了重构与提速；
+**Agent 主体（`agent/`、`tools/`、`memory/`、`llm/`、`eval/`）与整条多模态链路为本次从零实现。**
