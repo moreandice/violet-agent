@@ -350,7 +350,7 @@ def main() -> int:
     tts_status_ok = "[TTS] 测试状态：语音服务已就绪" in chat.history_win.text_display.toPlainText()
     print("tts_status_ui:", "OK" if tts_status_ok else "FAIL")
 
-    # 语音伪流式接线（离线替身）：空格按下 → start_listening(on_partial/on_final) →
+    # 语音流式接线（离线替身）：空格按下 → start_listening(on_partial/on_final) →
     # 增量只推输入框不发送 → 松键 stop_listening → 终稿 voice_result →
     # 失败文案不发送 / 正常文案走 send_message / ESC 取消并清掉草稿。
     # ESC 取消要覆盖三处（2026-12-26 补）：① 收音中；② 松开空格后的「识别中」（_voice_active 仍为 True）；

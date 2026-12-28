@@ -169,7 +169,7 @@ class ChatHistoryWindow(QMainWindow):
 class ChatWindow(QMainWindow):
     play_started = pyqtSignal(str)
     voice_result = pyqtSignal(str)
-    voice_partial = pyqtSignal(str)  # 伪流式增量文本（后台线程 emit → 主线程槽）
+    voice_partial = pyqtSignal(str)  # 流式增量文本（边说边出字；后台线程 emit → 主线程槽）
     tts_status = pyqtSignal(str)  # 语音状态文本（服务就绪 / 预热完成 / 播报进度）
     # 开机问候：播报线程（main 的看门线程 → core.tts.announce_greeting）只 emit 这两个信号，
     # 由主线程槽切立绘（控件只能在主线程碰）。与回答播报共用同一套「说话 / 待机」立绘。
@@ -390,7 +390,7 @@ class ChatWindow(QMainWindow):
         self.input_box.setText(text)
 
     def _clear_voice_partial(self) -> None:
-        """清掉伪流式留在输入框里的半截草稿（用户自己打的字不动）。"""
+        """清掉流式识别留在输入框里的半截草稿（用户自己打的字不动）。"""
         if self._voice_partial_text and self.input_box.text() == self._voice_partial_text:
             self.input_box.clear()
         self._voice_partial_text = ""
