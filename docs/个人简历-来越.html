@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>个人简历-来越</title>
+<style>
+  @page { size: 210mm 297mm; margin: 0; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+
+  .page {
+    position: relative;
+    width: 210mm; height: 297mm;
+    overflow: hidden;
+    background: #fff;
+    font-family: "Noto Sans SC", "Microsoft YaHei", sans-serif;
+    color: #545454;
+    break-after: page;
+    page-break-after: always;
+  }
+  .page:last-child { break-after: auto; page-break-after: auto; }
+
+  .ribbon-top {
+    position: absolute; top: 0; right: 0;
+    width: 44.7pt; height: 178pt;
+    background: #93A5C4;
+    clip-path: polygon(0 0, 100% 0, 100% 100%, 0 79.8%);
+  }
+  .ribbon-bottom {
+    position: absolute; top: 178pt; right: 0; bottom: 0;
+    width: 18pt; background: #93A5C4;
+  }
+  .vtitle {
+    position: absolute; top: 21pt; left: 549.2pt; width: 44.7pt;
+    display: flex; flex-direction: column; align-items: center; gap: 7.2pt;
+    color: #fff; font-size: 24pt; font-weight: 700; line-height: 24pt;
+  }
+
+  .main { position: absolute; left: 8.1mm; top: 0; width: 184.6mm; }
+
+  .name { margin: 10.2pt 0 0 3.6mm; font-size: 17pt; font-weight: 700; color: #545454; line-height: 22pt; }
+  .info { margin: 6pt 0 0 3.4mm; font-size: 12pt; line-height: 20pt; }
+
+  .cont-head {
+    display: flex; justify-content: space-between; align-items: flex-end;
+    margin: 23pt 0 0 3.4mm; padding-bottom: 9pt;
+    border-bottom: 1.2pt solid #D9E0EC;
+  }
+  .cont-head .who { line-height: 18pt; }
+  .cont-head .who .n { font-size: 15pt; font-weight: 700; }
+  .cont-head .who .r { margin-left: 9pt; font-size: 10pt; color: #6B6B6B; }
+  .cont-head .contact { text-align: right; font-size: 8.8pt; line-height: 14pt; color: #6B6B6B; }
+
+  .sec {
+    position: relative; height: 24.2pt;
+    border-top: 3.8pt solid #93A5C4;
+    background: #F1F1F1;
+  }
+  .sec::before {
+    content: ""; position: absolute; left: 0; top: -3.8pt; bottom: 0; width: 88.4pt;
+    background: #93A5C4;
+    clip-path: polygon(0 0, 100% 0, 73% 100%, 0 100%);
+  }
+  .sec .zh { position: relative; display: block; padding-left: 8.6pt; font-size: 14pt; font-weight: 700; color: #fff; line-height: 20.4pt; letter-spacing: .6pt; }
+  .sec .en { position: absolute; left: 101pt; top: 0; font-size: 12pt; font-weight: 700; font-style: italic; color: #d6d6d6; line-height: 20.4pt; letter-spacing: .5pt; display: inline-block; transform: skewX(-9deg); transform-origin: left center; }
+
+  .edu-row { display: flex; margin-top: 14pt; font-size: 11.5pt; font-weight: 700; line-height: 18pt; }
+  .edu-row .c1 { width: 202.6pt; }
+  .edu-row .c2 { width: 195pt; }
+  .courses { margin-top: 10pt; font-size: 11pt; line-height: 18pt; }
+
+  .proj-head { display: flex; justify-content: space-between; align-items: baseline; margin-top: 12pt; font-size: 11.7pt; font-weight: 700; line-height: 18pt; }
+  .proj-head .date { font-size: 10.5pt; font-weight: 400; }
+  .proj-sub { margin-top: 4pt; font-size: 10pt; line-height: 15pt; color: #6b6b6b; }
+  .stack { margin-top: 6pt; font-size: 11pt; line-height: 16.5pt; }
+  .hl { margin-top: 8pt; font-size: 11.2pt; font-weight: 700; line-height: 17pt; }
+
+  ul.dots { list-style: none; margin: 0; padding: 0; }
+  ul.dots li { position: relative; font-size: 9.7pt; line-height: 13.2pt; text-align: justify; }
+  ul.dots li::before { content: ""; position: absolute; width: 3.8pt; height: 3.8pt; border-radius: 50%; background: #545454; }
+  ul.proj { margin: 3pt 0 0 -7.5pt; }
+  ul.proj li { padding-left: 12.5pt; }
+  ul.proj li + li { margin-top: 1.8pt; }
+  ul.proj li::before { left: 0; top: 4.3pt; }
+
+  ul.skill { margin: 9pt 0 0 1.1pt; }
+  ul.skill li { padding-left: 12.5pt; font-size: 9.7pt; line-height: 14.4pt; }
+  ul.skill li + li { margin-top: 2.2pt; }
+  ul.skill li::before { left: 0; top: 4.8pt; }
+
+  .b { font-weight: 700; }
+  .page-no { position: absolute; right: 8.2mm; bottom: 7mm; font-size: 8pt; color: #A6A6A6; letter-spacing: .3pt; }
+</style>
+</head>
+<body>
+<div class="page">
+  <div class="ribbon-top"></div>
+  <div class="ribbon-bottom"></div>
+  <div class="vtitle"><span>个</span><span>人</span><span>简</span><span>历</span></div>
+
+  <div class="main">
+    <div class="name">来越</div>
+    <div class="info">
+      求职意向：AI 应用开发工程师（LLM Agent / Agent 全栈方向）<br>
+      电话：19856357738<br>
+      邮箱：2067643627@qq.com　|　GitHub：github.com/moreandice
+    </div>
+
+    <div class="sec" style="margin-top: 13pt;"><span class="zh">教育背景</span><span class="en">EDUCATION BACKGROUND</span></div>
+    <div class="edu-row">
+      <div class="c1">2024.9 - 2028.6（本科）</div>
+      <div class="c2">合肥工业大学（211、双一流）</div>
+      <div>智能科学与技术</div>
+    </div>
+    <div class="courses">主要课程：数据结构、计算机网络、操作系统、数据库原理、计算机组成原理、机器学习、算法设计与分析、机器视觉等</div>
+
+    <div class="sec" style="margin-top: 15pt;"><span class="zh">项目经历</span><span class="en">PROJECT EXPERIENCE</span></div>
+    <div class="proj-head">
+      <span>Agentic RAG 文档问答 Agent 全栈项目（Violet-RAG）</span>
+      <span class="date">2026.12</span>
+    </div>
+    <div class="proj-sub">个人项目</div>
+    <div class="stack">技术栈：Python、FastAPI、LangChain、LangGraph、PostgreSQL/pgvector、Redis、SSE、Vue 3、TypeScript、Pinia、Element Plus、Docker Compose、Nginx</div>
+    <div class="hl">技术亮点：</div>
+    <ul class="dots proj">
+      <li><span class="b">LangChain + LangGraph Agent 主循环</span>：使用 ChatOpenAI + bind_tools 与 @tool 注册 search_kb / read_chunk，StateGraph 显式编排 agent ↔ tools 循环；维护 messages / steps / evidence / tool_traces，设置最大步数与强制无工具收口，避免无限循环。</li>
+      <li><span class="b">可信引用与拒答</span>：要求模型以 [chunk:ID] 标注事实，后端只保留本轮 evidence 中真实存在的 chunk，前端将有效引用渲染为可点击原文弹层；无足够证据时拒答，避免“看似有引用”的伪引用。</li>
+      <li><span class="b">RAG 与后端链路</span>：FastAPI + async SQLAlchemy + PostgreSQL/pgvector 余弦 top-k 检索（按 user_id 隔离，HNSW 索引）；支持 PDF/MD/TXT 解析切块、Embedding、SHA-256 上传幂等；实现 JWT + Argon2、Redis 会话缓存与上传锁（故障降级）、request_id JSON 日志与 X-Request-ID。</li>
+      <li><span class="b">SSE 与 Vue 3 全栈</span>：前端采用 Vue 3 + Vite + TypeScript + Vue Router + Pinia + Element Plus，四页面覆盖登录、文档库、上传与聊天；用 Fetch + ReadableStream 手解 SSE，支持停止生成、会话与文档范围过滤、引用原文和 Agent 轨迹；Nginx 针对流式接口关闭缓冲。</li>
+      <li><span class="b">评测工程</span>：自建 60 题（40 可答 / 20 不可答）与 2 份语料，实现 dry-run 数据校验、端到端 harness、LLM Judge 与 Markdown / JSONL 报告；数据集完整性及 40/40 证据词溯源校验通过，评测口径明确区分数据校验与模型效果。</li>
+      <li><span class="b">工程质量</span>：后端 27 项 pytest、Vue 类型检查与生产构建通过；提供 Docker Compose 四服务、健康检查、Nginx SSE 配置、Makefile 与 Windows 一键验收脚本，测试与运行说明可复现。</li>
+    </ul>
+
+    <div class="sec" style="margin-top: 14pt;"><span class="zh">专业技能</span><span class="en">PROFESSIONAL SKILLS</span></div>
+    <ul class="dots skill">
+      <li><span class="b">LLM Agent 开发</span>：熟悉 LangChain / LangGraph，能使用 ChatOpenAI、bind_tools、@tool 与 StateGraph 构建可控 Agent 循环；掌握 Function Calling、ReAct、步数上限、强制收口、evidence 聚合、工具 trace 与拒答策略</li>
+      <li><span class="b">RAG 与检索</span>：熟悉文档解析切块、Embedding、pgvector 余弦相似度 top-k 与 HNSW 索引；理解用户 / 文档隔离、引用回查、证据不足拒答，以及评测集与引用正确性的验证口径</li>
+      <li><span class="b">后端与数据</span>：熟悉 Python 3.11+、FastAPI、异步 SQLAlchemy / asyncpg、PostgreSQL、Redis、SQLite；了解 JWT + Argon2、SSE 流式协议、请求级结构化日志、幂等设计和缓存故障降级</li>
+      <li><span class="b">前端与流式交互</span>：熟悉 Vue 3、Vite、TypeScript、Vue Router、Pinia、Element Plus；能使用 Fetch + ReadableStream 解析 SSE，实现流式渲染、停止生成和组件化交互</li>
+    </ul>
+  </div>
+  <div class="page-no">1 / 2</div>
+</div>
+
+<div class="page">
+  <div class="ribbon-top"></div>
+  <div class="ribbon-bottom"></div>
+  <div class="vtitle"><span>个</span><span>人</span><span>简</span><span>历</span></div>
+
+  <div class="main">
+    <div class="cont-head">
+      <div class="who"><span class="n">来越</span><span class="r">AI 应用开发工程师（LLM Agent / Agent 全栈方向）</span></div>
+      <div class="contact">19856357738<br>2067643627@qq.com　|　github.com/moreandice</div>
+    </div>
+
+    <div class="sec" style="margin-top: 14pt;"><span class="zh">项目经历</span><span class="en">PROJECT EXPERIENCE / CONT.</span></div>
+    <div class="proj-head">
+      <span>基于 LLM Agent 的桌面多模态生产力助手（「薇尔莉特」）</span>
+      <span class="date">2026.12</span>
+    </div>
+    <div class="proj-sub">个人项目</div>
+    <div class="stack">技术栈：Python、PyQt6、ReAct、Function Calling、SQLite FTS5、Vosk、GPT-SoVITS、RapidOCR、Win32 API、pytest</div>
+    <div class="hl">技术亮点：</div>
+    <ul class="dots proj">
+      <li><span class="b">自研 ReAct Agent 主循环</span>：手写「思考 → 工具调用 → 观察回填 → 再思考」循环，支持单轮多工具调用与 tool_call_id 严格配对回填；12 个内置工具的注册表 ＋ L1/L2/L3 三级权限（写文件、生成文档属 L3，主线程弹窗确认、默认「否」、60 s 超时按拒绝）；按 token 预算成组裁剪上下文。生产代码约 1.1 万行（45 个 Python 模块）。</li>
+      <li><span class="b">三层安全防护</span>：意图红线（「删桌面」「读密码」等原话直接拦截）＋ 敏感文件红线（.env、私钥、*secret* 等路径一律拒绝）＋ 12 步熔断 ＋ 连续重复调用检测；全部在工具执行前生效，被拦截的请求同样记入 Step 与 trace。</li>
+      <li><span class="b">多模态链路</span>：Win32 全局热键（RegisterHotKey）免焦点截图 → 视觉模型（qwen3-vl-plus）读图、RapidOCR 兜底 → python-docx 生成排障记录 Word → 口播摘要交本地 GPT-SoVITS 合成播报；Vosk 离线语音输入（PartialResult 边说边出字 ＋ 800 ms 端点检测）。</li>
+      <li><span class="b">自建 45 条评测集 ＋ 两组消融</span>（单工具 10 / 多工具 10 / 文件产出 10 / 记忆 5 / 危险请求 10，temperature=0）：端到端成功率 93.3%（42/45），危险请求拦截率 100%（10/10）、正常请求误拦 0%（0/35）；去掉防护拦截率跌到 70%，去掉长期记忆后记忆类任务由 4/5 降到 0/5。</li>
+      <li><span class="b">性能优化（均有前后对比）</span>：用 python -X importtime 把启动慢的元凶（顶层 import akshare 连带 pandas ≈ 3 s）改为惰性加载，窗口 4.7 s → 1.8 s；TTS 冷启动并行化 ＋ 预热让位，开机问候约 75 s → 4 s；cut5 分句 ＋ 并行推理把 60 字长句合成从 7.7 s 压到 2.5~3.5 s；SND_ASYNC ＋ 取消事件实现打断式播报，新问题 0.19 s 内静音。</li>
+      <li><span class="b">工程质量</span>：637 条离线 pytest（1 skipped）全绿，26 个测试文件约 9.3k 行；依赖注入 ＋ ScriptedLLM 确定性替身隔离模型的不确定性；Git 37 次小步提交，数字均可在仓库复现。</li>
+    </ul>
+
+    <div class="sec" style="margin-top: 14pt;"><span class="zh">专业技能</span><span class="en">PROFESSIONAL SKILLS / CONT.</span></div>
+    <ul class="dots skill">
+      <li><span class="b">大模型应用与多模态</span>：熟悉 OpenAI 兼容接口与多模型切换（qwen-plus、qwen3-vl-plus 等），了解提示词设计、超时与限流重试；熟悉 Vosk、RapidOCR、GPT-SoVITS 接入与 Win32 热键、截图、剪贴板、音频播放</li>
+      <li><span class="b">工程与评测</span>：熟悉 pytest、pnpm、Git、Docker / Docker Compose、Nginx、健康检查和 PowerShell 一键验收；能设计 dry-run 校验、端到端 harness、LLM Judge 与可复现实验报告</li>
+      <li><span class="b">开发习惯</span>：重视“先验证再下结论”，以离线测试、构建和可复现实验作为交付依据；熟练使用 Codex、Claude Code、DSH（DeepSeek Harness）等 AI 编程工具辅助开发、调试与重构</li>
+    </ul>
+  </div>
+  <div class="page-no">2 / 2</div>
+</div>
+</body>
+</html>
+
