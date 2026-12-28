@@ -1018,14 +1018,14 @@ git -C D:\violet-rag log --oneline
 | **RAG 与检索**：文档解析切块、Embedding、pgvector 余弦相似度 top-k、HNSW、用户 / 文档隔离、引用回查、评分口径 | 第 4 章。切块 500/80、中文分隔符、PDF 页码、GB18030 回退；Embedding 维度校验；`cosine_distance` 升序；`score=1-distance`；SQL 强制 `user_id + ready + document_ids`；引用白名单只认本轮 evidence | “文档怎么切？”“为什么保留 overlap？”“pgvector 里余弦距离和相似度是什么关系？”“前端传了别人的 chunk_id 会怎样？”“HNSW 是精确还是近似？” |
 | **后端与数据**：Python 3.11+、FastAPI、异步 SQLAlchemy / asyncpg、PostgreSQL、Redis、SQLite；JWT + Argon2、SSE、请求级结构化日志、幂等、缓存故障降级 | 第 4、5 章。async 路由/引擎/session；Argon2 慢哈希；JWT `sub/exp`；SHA-256 幂等 + Redis 锁 + DB 唯一约束；Redis 缓存 miss 回源、故障不阻断；`X-Request-ID`；SSE 响应头。SQLite 来自桌面项目，别和本项目的 PostgreSQL 混说 | “为什么密码不用 SHA-256？”“JWT 里放什么？”“相同文件重复上传怎么处理？”“Redis 挂了聊天还能用吗？”“SSE 为什么不是 WebSocket？” |
 | **前端与流式交互**：Vue 3、Vite、TypeScript、Vue Router、Pinia、Element Plus；Fetch + ReadableStream 解析 SSE、流式渲染、停止生成、组件化 | 第 5 章。为什么不用 EventSource（POST + Bearer + Abort）；增量 UTF-8 解码；按 `\n\n` 缓冲；`AbortController`；路由守卫 `/auth/me`；Pinia 管登录态；引用与轨迹组件 | “Fetch 怎么解析 SSE？”“chunk 边界切在中文中间会怎样？”“停止生成怎么实现？”“刷新页面引用和轨迹还在吗？”“为什么 Nginx 要关 proxy_buffering？” |
-| **大模型应用与多模态**：OpenAI 兼容接口、多模型切换、提示词设计、超时 / 限流重试；Vosk、RapidOCR、GPT-SoVITS、Win32 热键 / 截图 / 剪贴板 / 音频播放 | 两个项目合起来：本项目用 `CHAT_BASE_URL/API_KEY/MODEL` 与 `EMBED_*` 切换兼容端点；桌面项目做语音、OCR、TTS、全局热键。能区分“我接入的开源组件”与“我写的主循环/护栏/评测” | “怎么换模型厂商？”“配置错和服务端 5xx 哪个该重试？”“Vosk 的 PartialResult 是什么？”“GPT-SoVITS 是自研的吗？”（答：开源组件，我负责接入与调度） |
+| **大模型应用与多模态**：OpenAI 兼容接口、多模型切换、提示词设计、超时 / 限流重试；sherpa-onnx 流式语音（原型 Vosk）、RapidOCR、GPT-SoVITS、Win32 热键 / 截图 / 剪贴板 / 音频播放 | 两个项目合起来：本项目用 `CHAT_BASE_URL/API_KEY/MODEL` 与 `EMBED_*` 切换兼容端点；桌面项目做语音、OCR、TTS、全局热键。能区分“我接入的开源组件”与“我写的主循环/护栏/评测” | “怎么换模型厂商？”“配置错和服务端 5xx 哪个该重试？”“sherpa-onnx 的流式解码 / PartialResult 是什么？”“GPT-SoVITS 是自研的吗？”（答：开源组件，我负责接入与调度） |
 | **工程与评测**：pytest、pnpm、Git、Docker / Compose、Nginx、健康检查、PowerShell 一键验收；dry-run、端到端 harness、LLM Judge、可复现报告 | 第 6、7 章。27 个离线测试覆盖点；ScriptedChatModel / FakeRetriever；60 题结构；dry-run 和 E2E 的区别；Judge JSON 解析；Docker 四服务；`verify.ps1`；为什么当前没有模型效果数字 | “dry-run 能证明模型效果吗？”“为什么要构造不可答题？”“Judge 输出不合法怎么办？”“Docker 跑过吗？”（诚实答：当前环境没跑） |
 | **开发习惯**：先验证再下结论；用离线测试、构建、可复现实验作交付依据；Codex / Claude Code / DSH 辅助开发 | 能举具体例子：用 27 个离线测试锁定 Agent/引用协议；用 `pnpm build` 发现 Element Plus 大包警告；用 dry-run 发现并修正数据结构；没有真 Key 就坚持不写指标 | “你怎么保证 AI 写的代码是对的？”“举一个你因为验证而改变结论的例子。”“为什么简历不写准确率？” |
 
 ### 8.1 两个项目的技能边界怎么区分
 
 - **Violet-RAG**：LangChain + LangGraph、pgvector、FastAPI、SSE、Vue 3、评测工程；
-- **桌面助手**：手写 ReAct 主循环、PyQt6、SQLite FTS5、Vosk / RapidOCR / GPT-SoVITS、Win32；
+- **桌面助手**：手写 ReAct 主循环、PyQt6、SQLite FTS5、sherpa-onnx 流式语音 / RapidOCR / GPT-SoVITS、Win32；
 - 两者共同点：Agent 循环、Function Calling、工具、安全、评测；
 - 不要混说：不要在本项目里说“自研 ReAct 主循环”（Violet 用的是 LangGraph 显式图），也不要在桌面项目里说“用了 pgvector / Vue”。
 

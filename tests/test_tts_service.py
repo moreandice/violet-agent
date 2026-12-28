@@ -316,10 +316,12 @@ def test_synthesize_does_not_wait_when_not_booting(tts_mod, monkeypatch):
 # ------------------------------------------------------------ 合成提速（payload 契约，见 docs 10.10）
 
 
-def test_synthesize_payload_uses_cut5_batch_parallel_for_speed(tts_mod, monkeypatch):
-    """合成提速契约：一句话要按标点切小句 + 同一个 batch 并行解码，别被悄悄改回 cut2 / batch1。
+def test_synthesize_payload_uses_cut1_batch_parallel_for_speed(tts_mod, monkeypatch):
+    """合成契约：长句要切块 + 同一个 batch 并行解码；别退回 cut5（切太碎）、cut2（不切）、batch1。
 
     实测 60 字长句（RTX 4060 Laptop）：cut2 + batch1 = 7.7s；cut5 + batch8 = 2.4~3.0s。
+    12.28 换成 cut1（凑 4 句一块）：70 字天气稿 cut5 切 7 块 → 12 个停顿 / 25.1~26.5s，
+    cut1 只切 2 块 → 9 个停顿 / 19.2~20.6s（合成 2.4 → 4.8~5.8s，多等 2~3 秒换连贯语调）。
     """
     seen = {}
 
@@ -330,11 +332,11 @@ def test_synthesize_payload_uses_cut5_batch_parallel_for_speed(tts_mod, monkeypa
     monkeypatch.setattr(tts_mod.TTS_SESSION, "post", fake_post)
     assert tts_mod.synthesize("今天襄阳多云转晴，气温六到十四度。", "zh") is not None
 
-    assert seen["text_split_method"] == "cut5"      # 按标点切小句（cut2 凑 50 字一切 → 60 字不切）
+    assert seen["text_split_method"] == "cut1"      # 凑 4 句一块：cut5 会把「当前气温3.6℃，」这种 9 字碎块单独送合成
     assert seen["batch_size"] >= 4                  # 小句并行解码（实测 batch8 最快，4 是下限）
     assert seen["parallel_infer"] is True           # 关掉就退回逐条解码，切了白切
     assert seen["fragment_interval"] <= 0.1         # 小句之间别补服务端默认的 0.3s 静音
-    assert seen["speed_factor"] == 1.0              # 必须 1.0：非 1.0 走线性重采样变速，变调/电音
+    assert seen["speed_factor"] == 1.1              # 12.28 定在 1.1（1.0 偏慢、1.15 电音明显）；预热与日常共用这一份
 
 
 # ------------------------------------------------------------ 念得顺：符号清洗 / 短碎片合并 / 缓存版本
@@ -385,7 +387,7 @@ def test_tts_cache_key_tracks_version_and_synth_params(tts_mod, tmp_path, monkey
     assert base == tts_mod._tts_cache_path("你好。", "zh")
     assert base != tts_mod._tts_cache_path("你好。", "ja")
 
-    monkeypatch.setitem(tts_mod.TTS_SYNTH_PARAMS, "speed_factor", 1.1)
+    monkeypatch.setitem(tts_mod.TTS_SYNTH_PARAMS, "speed_factor", 1.3)  # 现值是 1.1，取个不同的
     assert base != tts_mod._tts_cache_path("你好。", "zh")
 
     monkeypatch.setitem(tts_mod.TTS_SYNTH_PARAMS, "speed_factor", 1.0)
@@ -808,7 +810,8 @@ def test_speak_synthesizes_all_then_plays_without_gap(tts_mod, monkeypatch):
     """先全部合成完、再一口气连播：on_play 在最后一句合成完之后、第一段播放之前。
 
     实测 GPT-SoVITS 合成 ≈ 音频时长 ×1.3（合成比播放慢），边合成边播必然在句间空十几秒，
-    听感就是「播到一半没声」。所以口播稿压到 2 句 / 100 字（见 tts_summary），
+    听感就是「播到一半没声」。所以默认口播稿是「首句 + 尾句」摘要（见 tts_summary；
+    短回答 ≤2 句或 ≤300 字才整篇全念），
     合成完再连播：段与段之间不留等合成的空档。
     """
     order: list = []

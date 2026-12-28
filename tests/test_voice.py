@@ -1,6 +1,6 @@
 """voice_input.py 的离线测试：纯函数 / 静音端点 / 会话状态机 / 摘要播报。
 
-不碰真麦克风、不加载真 Vosk 模型、不联网：模型与音频流都用假货注入。
+不碰真麦克风、不加载真语音模型、不联网：模型与音频流都用假货注入。
 """
 
 from __future__ import annotations
@@ -160,37 +160,176 @@ def test_endpoint_voice_in_the_middle_resets_silence_run():
 # ---------------------------------------------------------------- 模型加载
 
 
+def _make_model_dir(tmp_path, names=("tokens.txt", "encoder.int8.onnx", "decoder.onnx", "joiner.int8.onnx")):
+    """在 tmp_path 里造几个假模型文件（只建空文件，_get_model 只看文件名）。"""
+    for name in names:
+        (tmp_path / name).write_bytes(b"x")
+    return tmp_path
+
+
+def test_locate_model_files_prefers_int8_and_names_the_missing_one(tmp_path):
+    _make_model_dir(tmp_path, ("tokens.txt", "encoder.onnx", "encoder.int8.onnx",
+                               "decoder.onnx", "joiner.int8.onnx"))
+
+    tokens, encoder, decoder, joiner = voice_input.locate_model_files(tmp_path)
+    assert tokens == str(tmp_path / "tokens.txt")
+    assert encoder.endswith("encoder.int8.onnx")  # 同类多个时优先 int8
+    assert decoder.endswith("decoder.onnx")
+    assert joiner.endswith("joiner.int8.onnx")
+
+    (tmp_path / "joiner.int8.onnx").unlink()
+    with pytest.raises(FileNotFoundError) as err:
+        voice_input.locate_model_files(tmp_path)
+    assert "无法识别" in str(err.value)
+    assert "joiner" in str(err.value)
+
+    with pytest.raises(FileNotFoundError) as err2:
+        voice_input.locate_model_files(tmp_path / "empty")
+    assert "无法识别" in str(err2.value)
+
+
 def test_get_model_is_lazy_singleton(monkeypatch, tmp_path):
     created = []
 
-    class FakeVoskModel:
-        def __init__(self, path):
-            created.append(path)
+    class FakeOnlineRecognizer:
+        @staticmethod
+        def from_transducer(**kwargs):
+            created.append(kwargs)
+            return "识别器"
 
-    monkeypatch.setitem(sys.modules, "vosk", types.SimpleNamespace(Model=FakeVoskModel))
-    monkeypatch.setattr(app_config, "VOSK_MODEL_DIR", tmp_path)
+    _make_model_dir(tmp_path)
+    monkeypatch.setitem(
+        sys.modules,
+        "sherpa_onnx",
+        types.SimpleNamespace(OnlineRecognizer=FakeOnlineRecognizer),
+    )
+    monkeypatch.setattr(app_config, "SHERPA_MODEL_DIR", tmp_path)
 
     first = voice_input._get_model()
     second = voice_input._get_model()
-    assert first is second
-    assert created == [str(tmp_path)]  # 只加载一次
+    assert first is second == "识别器"
+    assert len(created) == 1  # 只加载一次
+    assert created[0]["tokens"].endswith("tokens.txt")
+    assert created[0]["encoder"].endswith("encoder.int8.onnx")
+    assert created[0]["sample_rate"] == 16000
+    assert created[0]["enable_endpoint_detection"] is True
 
 
 def test_missing_model_gives_readable_error(monkeypatch, tmp_path):
-    monkeypatch.setattr(app_config, "VOSK_MODEL_DIR", tmp_path / "not-there")
+    monkeypatch.setattr(app_config, "SHERPA_MODEL_DIR", tmp_path / "not-there")
     with pytest.raises(FileNotFoundError) as err:
         voice_input._get_model()
     assert "无法识别" in str(err.value)
-    assert "Vosk 模型未找到" in str(err.value)
+    assert "Sherpa 模型未找到" in str(err.value)
 
 
 def test_missing_model_is_reported_through_on_final(monkeypatch, tmp_path):
-    monkeypatch.setattr(app_config, "VOSK_MODEL_DIR", tmp_path / "not-there")
+    monkeypatch.setattr(app_config, "SHERPA_MODEL_DIR", tmp_path / "not-there")
     finals = []
     voice_input.start_listening(on_final=finals.append)
     assert _wait_until(lambda: finals)
     assert finals[0].startswith("无法识别")
-    assert "Vosk 模型未找到" in finals[0]
+    assert "Sherpa 模型未找到" in finals[0]
+
+
+# ---------------------------------------------------------------- sherpa-onnx 适配器
+
+
+class FakeSherpaStream:
+    """假 sherpa stream：记下喂进来的音频（采样率、采样点数）并通知假识别器。"""
+
+    def __init__(self, recognizer):
+        self.rec = recognizer
+        self.audio = []
+
+    def accept_waveform(self, sample_rate, samples):
+        self.audio.append((sample_rate, len(samples)))
+        self.rec._on_waveform(sample_rate, samples)
+
+
+class FakeSherpaRecognizer:
+    """假 OnlineRecognizer：每喂一块音频，解出来的文本按 texts 依次推进；可在第 endpoint_at 块报句尾。"""
+
+    def __init__(self, texts=("今天", "今天襄阳"), endpoint_at=None):
+        self.texts = list(texts)
+        self.endpoint_at = endpoint_at
+        self.fed = 0
+        self.pending = 0  # 还要解几轮码
+        self.text = ""
+        self.endpoint = False
+        self.decode_calls = 0
+        self.resets = 0
+
+    def create_stream(self):
+        return FakeSherpaStream(self)
+
+    def _on_waveform(self, sample_rate, samples):
+        self.fed += 1
+        self.pending += 1
+        self.text = self.texts[min(self.fed - 1, len(self.texts) - 1)]
+        self.endpoint = self.fed == self.endpoint_at
+
+    def is_ready(self, stream):
+        return self.pending > 0
+
+    def decode_stream(self, stream):
+        self.pending -= 1
+        self.decode_calls += 1
+
+    def is_endpoint(self, stream):
+        return self.endpoint
+
+    def get_result(self, stream):
+        return self.text
+
+    def reset(self, stream):
+        self.resets += 1
+        self.text = ""
+
+
+def test_pcm16_to_float_scales_to_unit_range():
+    assert voice_input.pcm16_to_float(b"") == []
+    assert voice_input.pcm16_to_float(b"\x01") == []  # 不足一个采样
+    assert voice_input.pcm16_to_float(_pcm(16384, 2)) == pytest.approx([0.5, 0.5])
+    assert voice_input.pcm16_to_float(_pcm(-32768, 1)) == pytest.approx([-1.0])
+
+
+def test_sherpa_adapter_partial_then_endpoint_piece():
+    fake = FakeSherpaRecognizer(texts=("今天", "今天襄阳"), endpoint_at=2)
+    adapter = voice_input.SherpaStreamRecognizer(fake)
+
+    assert adapter.AcceptWaveform(_pcm(0, 1600)) is False  # 第 1 块：还没到句尾
+    assert json.loads(adapter.PartialResult()) == {"partial": "今天"}
+
+    assert adapter.AcceptWaveform(_pcm(0, 1600)) is True  # 第 2 块：识别器自己断出句尾
+    assert json.loads(adapter.Result()) == {"text": "今天襄阳"}
+    assert fake.resets == 1  # 断句后内部已 reset，接着识别下一句
+    assert fake.decode_calls == 2
+
+    # 音频按 16k、float 采样点喂给 sherpa：100ms 一块 = 1600 个采样
+    assert adapter._stream.audio == [(16000, 1600), (16000, 1600)]
+
+
+def test_sherpa_adapter_final_result_takes_remaining_text():
+    fake = FakeSherpaRecognizer(texts=("今天襄阳天气怎么样",), endpoint_at=None)
+    adapter = voice_input.SherpaStreamRecognizer(fake)
+
+    assert adapter.AcceptWaveform(_pcm(0, 1600)) is False
+    assert json.loads(adapter.FinalResult()) == {"text": "今天襄阳天气怎么样"}
+    assert json.loads(adapter.FinalResult()) == {"text": ""}  # 取过就 reset 了
+
+
+def test_record_loop_works_with_sherpa_adapter(monkeypatch):
+    """_record_loop 不认 Vosk/sherpa，只认四个方法：接上真适配器 + 假 sherpa 也能跑通。"""
+    fake = FakeSherpaRecognizer(texts=("今天", "今天襄阳天气"), endpoint_at=None)
+    monkeypatch.setattr(voice_input, "_get_model", lambda: fake)
+    monkeypatch.setattr(voice_input, "_open_stream", lambda: FakeStream([VOICED, VOICED] + [SILENCE] * 8))
+
+    partials, finals = [], []
+    voice_input.start_listening(on_partial=partials.append, on_final=finals.append)
+    assert _wait_until(lambda: finals)
+    assert partials == ["今天", "今天襄阳天气"]
+    assert finals == ["今天襄阳天气"]
 
 
 def test_microphone_error_is_reported_through_on_final(monkeypatch):
@@ -218,7 +357,7 @@ def test_partials_then_silence_endpoint_delivers_final_once(monkeypatch):
 
     assert _wait_until(lambda: finals)
     assert partials == ["今天", "今天襄阳", "今天襄阳天气"]
-    assert finals == ["今天襄阳天气怎么样"]  # 终稿：去掉了 Vosk 的拼音间空格
+    assert finals == ["今天襄阳天气怎么样"]  # 终稿：去掉了词间空格
     assert stream.closed is True
     assert len(stream.chunks) == 1  # 静音端点就跳出循环了：最后那块没再读
     assert voice_input.stop_and_recognize() == "今天襄阳天气怎么样"
@@ -316,7 +455,7 @@ def test_summarize_reads_short_answer_in_full():
     assert len(text) <= 100
     assert summarize_for_tts(text) == text             # 4 句但只有 38 字 → 全念
     assert summarize_for_tts(text, max_sentences=2) == text
-    # 句数也放行：2 句各 60 字（总 122 字 > 100）→ 全念
+    # 2 句各 60 字（总 122 字 ≤ 300）→ 全念
     two_long = "甲" * 60 + "。" + "乙" * 60 + "。"
     assert summarize_for_tts(two_long) == two_long
     # 把句数上限调到 1、字数阈值也调小 → 才进入「首句 + 省略提示」
@@ -327,16 +466,40 @@ def test_summarize_reads_short_answer_in_full():
 
 
 def test_summarize_long_answer_keeps_first_and_tail_with_hint():
-    """10.15：长回答（>2 句且 >100 字）→ 首句 + 尾句 + 「中间内容请查看回复区。」"""
-    text = "".join(f"第{i}句话凑字数，把总字数撑过一百的预算。" for i in range(1, 9))
+    """10.15：长回答（>2 句且 >300 字）→ 首句 + 尾句 + 「中间内容请查看回复区。」"""
+    text = "".join(f"第{i}句话凑字数，把总字数撑过三百的预算。" for i in range(1, 17))
+    assert len(text) > 300                      # 12.28 起字数线是 300（旧线 100）
     got = summarize_for_tts(text)
     assert got == (
-        "第1句话凑字数，把总字数撑过一百的预算。"
-        "第8句话凑字数，把总字数撑过一百的预算。"
+        "第1句话凑字数，把总字数撑过三百的预算。"
+        "第16句话凑字数，把总字数撑过三百的预算。"
         "中间内容请查看回复区。"
     )
     assert "第4句" not in got and "第5句" not in got
     assert "…" not in got and len(got) < len(text)
+
+
+def test_summarize_default_threshold_raised_to_300_chars():
+    """12.28：整篇全念的字数线 100 → 300（150~250 字的热点 / 天气回答不再被砍成首尾两句）。"""
+    from core.tts_summary import FULL_READ_MAX_CHARS, FULL_READ_MAX_SENTENCES
+
+    assert (FULL_READ_MAX_SENTENCES, FULL_READ_MAX_CHARS) == (2, 300)
+
+    # 8 句 240 字：> 2 句，但 ≤ 300 字 → 整篇全念（换算成旧线 100 字时会被摘要）
+    text = "".join(
+        f"第{i}句话凑字数，把总字数撑到二百五十左右看看能不能全念出来。" for i in range(1, 9)
+    )
+    assert 200 < len(text) <= FULL_READ_MAX_CHARS
+    assert summarize_for_tts(text) == text
+
+    # 11 句 332 字：过线 → 回到「首句 + 尾句 + 提示」
+    many = "".join(
+        f"第{i}句话凑字数，把总字数撑到二百五十左右看看能不能全念出来。" for i in range(1, 12)
+    )
+    assert len(many) > FULL_READ_MAX_CHARS
+    got = summarize_for_tts(many)
+    assert got.startswith("第1句话") and "第11句话" in got
+    assert "第5句话" not in got and got.endswith("中间内容请查看回复区。")
 
 
 def test_summarize_tail_prefers_labeled_section_sentence():
@@ -354,7 +517,8 @@ def test_summarize_tail_prefers_labeled_section_sentence():
         "- 补充危险请求拦截用例\n"
         "- 整理答辩材料\n"
     )
-    got = summarize_for_tts(report)
+    # 12.28 字数线 100 → 300 后，这份 150 字的周报默认会全念；测「尾句怎么挑」要显式压预算
+    got = summarize_for_tts(report, max_chars=100)
     assert got == (
         "周报，本周完成，完成 Agent 工具注册表重构，支持动态发现工具。"
         "下周计划，补充危险请求拦截用例。"
@@ -417,7 +581,8 @@ def test_summarize_heading_does_not_eat_sentence_budget():
         "- 补充危险请求拦截用例\n"
         "- 整理答辩材料\n"
     )
-    got = summarize_for_tts(report)
+    # 这份周报 150 字，默认（300 字线）会整篇全念 → 显式压预算，验的才是「标题不占句数」
+    got = summarize_for_tts(report, max_chars=100)
     # 标题 + 小节名贴在第 1 句正文前面（序号「一、」剥掉），不单独占名额
     assert got.startswith("本周工作周报（12.15-12.21），本周完成，完成 Agent 工具注册表重构")
     assert "存在问题" not in got                      # 中间的小节整段被省掉
@@ -466,7 +631,9 @@ def test_full_text_for_tts_has_no_budget_and_strips_markdown():
         "整理答辩材料与演示脚本"
     )
     assert "#" not in got and "-" not in got
-    assert got != summarize_for_tts(report) and len(got) > len(summarize_for_tts(report))
+    # 默认预算下这份 112 字的周报现在也是全念（300 字线）；压到 100 字才看得出全文通道「不设预算」
+    brief = summarize_for_tts(report, max_chars=100)
+    assert got != brief and len(got) > len(brief)
     assert full_text_for_tts("") == "" and full_text_for_tts(None) == ""
 
 

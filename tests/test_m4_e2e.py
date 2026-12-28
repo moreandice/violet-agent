@@ -35,7 +35,7 @@ from PyQt6.QtGui import QColor, QImage
 
 from agent.guard import Guard
 from agent.loop import AgentLoop, REJECTED_TEXT
-from core.tts_summary import summarize_for_tts
+from core.tts_summary import FULL_READ_MAX_CHARS, summarize_for_tts
 from eval.mock_llm import ScriptedLLM, reply_text, reply_tool
 from tools.impl.documents import DocumentWriterTool
 from tools.impl.vision import DescribeImageTool
@@ -202,11 +202,11 @@ def test_m4_demo_chain_screenshot_to_docx_with_confirm_and_artifact(tmp_path):
     ]
     assert final_tool_ids == ["call_0_1", "call_1_1"]
 
-    # 9) 口播稿（10.15 方案②）：短回答全念。这条回答 4 句 79 字 ≤ 100 字，
+    # 9) 口播稿（10.15 方案②）：短回答全念。这条回答 4 句 79 字 ≤ 300 字（12.28 调高），
     #    属于「短回答」→ 摘要就是全文，一句不丢；界面拿到的同样是全文。
     #    只有长回答才会走「首句 + 尾句 + 中间内容请查看回复区。」的抽取式摘要。
     spoken = summarize_for_tts(result.answer)
-    assert len(result.answer) <= 100  # 前提：这条确实是短回答
+    assert len(result.answer) <= FULL_READ_MAX_CHARS  # 前提：这条确实是短回答
     assert spoken == result.answer  # 短回答：TTS 与回复区一字不差
     assert not spoken.endswith("…")
 

@@ -25,7 +25,7 @@
 | **安全与可控** | 三层防护（意图红线、敏感文件红线、12 步熔断、连续重复调用检测）+ L1/L2/L3 权限模型；L3 操作（写文件 / 生成文档）必须在主线程弹窗确认，默认按钮「否」，60 秒超时按拒绝 |
 | **记忆** | 短期：最近 8 轮最终问答；长期：SQLite 一个库 —— `user_profile` 键值画像 + `experience` FTS5 全文经验库（中文 bigram 切词、bm25 排序），任务开始时把画像 + top1 经验拼进 system；失败另存 `failure_case` 只做复盘、不进 prompt |
 | **看屏幕** | Win32 全局热键 `Ctrl+Alt+S` 截图（无需窗口焦点）→ 视觉模型 `describe_image` 读图；`ocr_image`（RapidOCR 本地）逐字兜底；`Ctrl+V` 可把剪贴板里的图片当待发截图 |
-| **语音输入** | 按住空格说话，Vosk 离线伪流式识别（边说边出字、800 ms 能量端点自动断句），`ESC` 随时取消 |
+| **语音输入** | 按住空格说话，sherpa-onnx 流式 Zipformer 离线识别（边说边出字、800 ms 能量端点自动断句），`ESC` 随时取消 |
 | **语音播报** | 本地 GPT-SoVITS 合成；口播稿规则（短回答全念，长回答「首句 + 尾句 + 提示」；点名「朗读」走全文）；「最新一条说了算」的打断式播放通道；开机问候约 4 秒出声 |
 | **文档产出** | `document_writer` 模板法生成 Word 周报 / 书信 / 文案（`.docx`）、Excel 待办清单（`.xlsx`）；生成后侧栏出现**可点击的产物卡片**，点击用系统默认程序打开 |
 | **可观测** | 每次工具调用记一条 Step（参数 / 结果 / 状态 / 耗时 / 签名），侧栏实时显示；JSONL trace 每行带 `git_commit` / `model` / `temperature` / `usage` / `attempts` / `elapsed` |
@@ -54,7 +54,7 @@
 │  ui/chat_window.py   聊天窗 · 回复区打字机 · Step 侧栏     ui/mascot_window.py  立绘状态机   │
 │  ui/workers.py       AgentWorker(QThread) · ConfirmBridge（跨线程确认弹窗桥）              │
 │  ui/hotkey.py        全局热键     ui/screenshot.py 截图     ui/artifacts.py 产物卡片        │
-│  voice_input.py      Vosk 语音输入                                                       │
+│  voice_input.py      sherpa-onnx 流式识别                                                │
 └───────────────────────────────────────┬──────────────────────────────────────────────┘
                                         │ 回调只 emit Qt 信号；后台线程绝不直接碰控件
 ┌──────────────────────── Agent 层（可离线测试，不依赖 Qt / HTTP）────────────────────────┐
@@ -147,14 +147,16 @@ Ctrl+Alt+S（Win32 RegisterHotKey，独立线程注册+消息循环，不抢焦�
 
 ### 语音
 
-**输入**（`voice_input.py`）：Vosk 中文小模型离线识别；按住空格开一个会话，后台线程每 100 ms 喂一块音频；
-`AcceptWaveform` 为 False 时 `PartialResult()` 有变化就回调（边说边出字）；能量检测连续 800 ms 低于阈值即断句；
-松开空格也会收尾；`ESC` 作废本次会话，迟到的终稿丢弃。
+**输入**（`voice_input.py`）：sherpa-onnx 流式 Zipformer（online transducer，CPU int8，不用 GPU）离线识别；
+按住空格开一个会话，后台线程每 100 ms 喂一块音频，每块做完增量解码（20 个汉字左右的一句话约 0.5 s 出终稿，
+比实时快 10 倍）；`AcceptWaveform` 为 False 时 `PartialResult()` 有变化就回调（边说边出字），
+识别器自己断出句尾时 `Result()` 取走这一句；能量检测连续 800 ms 低于阈值即断句；松开空格也会收尾；
+`ESC` 作废本次会话，迟到的终稿丢弃。
 
 **输出**（`core/tts.py` + `core/tts_summary.py`）：
 
-- 口播稿：回复区永远显示全文，TTS 只念口播稿 —— 短回答（≤2 句或 ≤100 字）全念；长回答念「首句 + 尾句 + 中间内容请查看回复区。」；用户点名「朗读 / 读一下 / 念一遍」走全文。
-- 合成：HTTP 调本地 GPT-SoVITS `/tts`，payload 用 `text_split_method=cut5` + `batch_size=8` + `parallel_infer=True` 把 60 字长句的合成从 ~7.7 s 压到 ~2.5 s；拿到 wav 后做帧级 RMS 静音压缩（把 cut5 带来的句中长静音截到 0.32 s）；
+- 口播稿：回复区永远显示全文，TTS 只念口播稿 —— 短回答（≤2 句或 ≤300 字）全念；长回答念「首句 + 尾句 + 中间内容请查看回复区。」；用户点名「朗读 / 读一下 / 念一遍」走全文。
+- 合成：HTTP 调本地 GPT-SoVITS `/tts`，payload 用 `text_split_method=cut1`（凑 4 句一块）+ `batch_size=8` + `parallel_infer=True`：60 字长句的合成从 ~7.7 s 压到 ~2.5 s，又不把一句切成「当前气温3.6℃，」这种 9 字碎块（70 字天气稿实测：cut5 → 12 个句中停顿 / 25~26.5 s，cut1 → 9 个 / 19~20.6 s）；拿到 wav 后做帧级 RMS 静音压缩（句中超过 0.32 s 的停顿截到 0.32 s）；
 - 播放：`winsound` `SND_ASYNC` 起播 + 按 wav 时长自己计时 + 每 50 ms 看取消事件 → 新问题一来 0.19 s 内静音；
 - 通道：「最新一条说了算」——每条任务带递增 `gen` 与 `cancel` 事件，新问题打断正在念的、队列里旧的任务直接作废；回调契约：`on_play` 只在全部音频就绪即将开播时调一次，`on_audio_finish` 无论成功失败打断都恰好调一次（**语音可以丢、文字一条不丢**）；
 - 启动：`main.py` 最先拉起 GPT-SoVITS（冷启动 ~34 s），窗口 ~1.8 s 可输入，开机问候直接读永久存档音频 ~4 s 出声，服务就绪后后台预热垫掉首句 ~15 s 固定开销。
@@ -167,7 +169,7 @@ Ctrl+Alt+S（Win32 RegisterHotKey，独立线程注册+消息循环，不抢焦�
 
 - Windows 10 / 11 x64，Python **3.10**
 - 一个大模型 API Key（任意兼容 OpenAI Chat Completions 的服务；示例用火山方舟 / 阿里云百炼的 qwen）
-- 可选：麦克风 + Vosk 中文模型（语音输入）
+- 可选：麦克风 + sherpa-onnx 流式 Zipformer 中文模型（语音输入）
 - 可选：本地 GPT-SoVITS（语音播报，需 NVIDIA GPU；不装就把 `ENABLE_TTS=false`）
 
 ### 2. 安装依赖
@@ -199,7 +201,14 @@ copy config.env.example config.env
 | `VOICE_SILENCE_MS` / `VOICE_ENERGY_THRESHOLD` | | 语音端点静音毫秒（800）/ 静音判定阈值（400） |
 
 > `config.env` 已在 `.gitignore` 中，**不会**被提交；请勿把 key 写进代码。
-> 语音输入需要把 `vosk-model-small-cn-0.22` 解压到 `vosk-model/` 目录（模型文件不入库）。
+> 语音输入模型：下载 [sherpa-onnx-streaming-zipformer-zh-int8-2025-06-30.tar.bz2](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-zh-int8-2025-06-30.tar.bz2)
+> （约 127 MB），解压到 `sherpa-model/` 目录（模型文件不入库）：
+>
+> ```powershell
+> New-Item -ItemType Directory -Force sherpa-model | Out-Null
+> curl.exe -L -o sherpa-model\zh.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-zh-int8-2025-06-30.tar.bz2
+> tar.exe -xjf sherpa-model\zh.tar.bz2 -C sherpa-model
+> ```
 
 ### 4. 启动
 
@@ -213,7 +222,7 @@ copy config.env.example config.env
 # 全量离线测试（不联网、不需要 API Key）
 .\.venv\Scripts\python.exe -X utf8 -m pytest tests -q -rs
 
-# 离屏建窗口：验证 PyQt + 立绘 + Vosk 都能加载
+# 离屏建窗口：验证 PyQt + 立绘 + m2m100 都能加载
 .\.venv\Scripts\python.exe smoke_ui.py
 
 # 30 秒演示链路离线 E2E（ScriptedLLM + 假视觉客户端：真循环 / 真工具 / 真确认）
@@ -271,7 +280,7 @@ agent-assistant/
 ├── config.env.example       配置模板（复制为 config.env 后填写）
 ├── prompt.txt               「薇尔莉特」人设提示词
 ├── requirements.txt
-├── voice_input.py           Vosk 伪流式语音输入
+├── voice_input.py           sherpa-onnx 流式语音输入
 ├── crawler.py               天气 / B 站热榜 / 汇率金价（旧链路的原始函数）
 ├── smoke_ui.py              离屏 UI 冒烟脚本
 │
@@ -322,7 +331,7 @@ agent-assistant/
 ├── tests/                   离线测试（约 6.7k 行，20+ 个文件）
 ├── docs/                    设计文档（见下）
 ├── static/prep_png/         立绘素材（本地保留，不入库）
-├── vosk-model/              语音识别模型（本地保留，不入库）
+├── sherpa-model/            语音识别模型（本地保留，不入库）
 ├── workspace/               工作区沙箱（Agent 文件操作的根目录，运行期生成）
 └── data/                    日志 / 缓存 / 截图 / memory.db / trace.jsonl（运行期生成）
 ```
@@ -333,7 +342,7 @@ agent-assistant/
 
 - 只支持 **Windows**（热键 / 截图 / 剪贴板 / 播放都基于 Win32）。
 - 内置 12 个工具，覆盖面有限；不包含浏览器自动化。
-- 语音输入是「伪流式」：端点检测只看能量，不是 VAD；不做真流式 ASR。
+- 语音输入是 sherpa-onnx 流式 Zipformer（边说边出字）；断句靠 800ms 能量静音 + 识别器端点，不是 VAD（不区分人声/噪声）；整段精修（SenseVoiceSmall / faster-whisper）还没接。
 - 长期记忆的向量召回只留了接口、默认关闭（没有阈值标定前，靠 FTS5 bm25 + 无命中不召回）。
 - 语音播报需要本地 GPT-SoVITS + NVIDIA GPU；未安装时 `ENABLE_TTS=false`，文字链路不受影响。
 - 未做：LangGraph 对照实验（E3）、本地 7B 模型对照（E4）。
@@ -353,7 +362,7 @@ agent-assistant/
 ## 技术栈
 
 Python 3.10 · PyQt6 · ReAct / Function Calling · SQLite FTS5 · `requests` · python-docx · openpyxl ·
-Vosk（离线语音识别）· GPT-SoVITS（本地语音合成）· RapidOCR（可选）· transformers（m2m100 中译日，可选）·
+sherpa-onnx（离线流式语音识别）· GPT-SoVITS（本地语音合成）· RapidOCR（可选）· transformers（m2m100 中译日，可选）·
 Win32 ctypes（全局热键 / 剪贴板 / 播放）· pytest
 
 ---
@@ -361,5 +370,5 @@ Win32 ctypes（全局热键 / 剪贴板 / 播放）· pytest
 ## 说明
 
 个人项目 · 校内课程设计。
-界面立绘与语音服务（Vosk / GPT-SoVITS）沿用早期原型并做了重构与提速；
+界面立绘与语音播报（GPT-SoVITS）沿用早期原型并做了重构与提速，语音识别已从 Vosk 换成 sherpa-onnx 流式 Zipformer；
 **Agent 主体（`agent/`、`tools/`、`memory/`、`llm/`、`eval/`）与整条多模态链路为本次从零实现。**

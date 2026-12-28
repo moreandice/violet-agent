@@ -1478,14 +1478,14 @@ create_async_engine("postgresql+asyncpg://...", pool_pre_ping=True)   # 连接�
 
 **一句话定位**：一个常驻 Windows 桌面的本地多模态 Agent：用户可以用文字、语音、截屏下达任务；模型通过 Function Calling 调 12 个工具（查天气/资讯/行情、读写文件、剪贴板、看图 OCR、生成 Word/Excel），由手写 ReAct 循环驱动「思考 → 调用 → 观察 → 再思考」，并带三级权限、安全护栏、长期记忆、流式播报和 45 条可复现评测。
 
-**技术栈一句话**：Python 3.10 + PyQt6（QThread 信号槽）+ 自研 Agent 循环/工具注册表/Guard + OpenAI 兼容 Chat Completions（文本 qwen-plus、视觉 qwen3-vl-plus）+ SQLite/FTS5 + Vosk（离线语音输入）+ RapidOCR（本地 OCR）+ GPT-SoVITS（本地 TTS）+ python-docx/openpyxl + pytest。生产代码约 1.1 万行、45 个 Python 模块（按简历口径）；测试为 25 个 `test_*.py`（含 conftest 共 26 个文件），`pytest --collect-only` 实测收集 **638** 项，交付口径说「**637 通过 + 1 跳过**」，若被要求现场验证，以实际终端输出为准。
+**技术栈一句话**：Python 3.10 + PyQt6（QThread 信号槽）+ 自研 Agent 循环/工具注册表/Guard + OpenAI 兼容 Chat Completions（文本 qwen-plus、视觉 qwen3-vl-plus）+ SQLite/FTS5 + sherpa-onnx 流式 Zipformer（离线语音输入，原型 Vosk）+ RapidOCR（本地 OCR）+ GPT-SoVITS（本地 TTS）+ python-docx/openpyxl + pytest。生产代码约 1.1 万行、45 个 Python 模块（按简历口径）；测试为 25 个 `test_*.py`（含 conftest 共 26 个文件），`pytest --collect-only` 实测收集 **638** 项，交付口径说「**637 通过 + 1 跳过**」，若被要求现场验证，以实际终端输出为准。
 
 **诚实边界（一定要主动划清）**：
 
 | 模块 | 我做了什么 | 口径 |
 |---|---|---|
 | Agent 主循环、工具注册表、12 工具、Guard 护栏、ConfirmBridge、上下文成组裁剪、短期/长期记忆、45 条评测与消融、性能优化 | **从零设计并实现**，是我能逐行讲的部分 | 主战场 |
-| PyQt6 窗口、透明置顶立绘、聊天窗、Step 侧栏、热键/截屏、Vosk 语音输入、GPT-SoVITS 语音播报 | **在已有桌宠/语音壳子上改造并接入 Agent**；不是每一行都我原创 | 不抢功，讲「我如何把它接进 Agent 主链路」 |
+| PyQt6 窗口、透明置顶立绘、聊天窗、Step 侧栏、热键/截屏、语音输入（原型 Vosk，12-28 已自己换成 sherpa-onnx 流式 Zipformer）、GPT-SoVITS 语音播报 | **在已有桌宠/语音壳子上改造并接入 Agent**；不是每一行都我原创（语音引擎替换、适配器、测试是自己写的） | 不抢功，讲「我如何把它接进 Agent 主链路」 |
 | 在线模型调用 | 任意 OpenAI 兼容接口；评测用 qwen-plus / qwen3-vl-plus | 不声称自训模型 |
 | 评测结果 | 单模型 temperature=0、45 条固定集、live 跑出的结果 | 不夸大成「行业基准」 |
 
@@ -1596,8 +1596,8 @@ Ctrl+Alt+S（Win32 全局热键，独立线程消息循环，不抢焦点）
   → tts_summary 把回答变口播稿 → GPT-SoVITS 合成 → 播放
 ```
 
-- **语音输入**：Vosk 离线中文小模型；按住空格说话，后台线程每 100ms 喂音频，`PartialResult` 边说边出字，能量检测连续 800ms 低于阈值自动断句，松开空格收尾，ESC 取消并丢弃迟到终稿。
-- **语音输出**：回复区永远显示全文，TTS 只念口播稿——短回答（≤2 句或 ≤100 字）全念；长回答念「首句 + 尾句 + 中间内容请查看回复区」；用户说「朗读/念一遍」走全文。
+- **语音输入**：sherpa-onnx 流式 Zipformer（online transducer，CPU int8；原型是 Vosk 中文小模型，12-28 已换）；按住空格说话，后台线程每 100ms 喂一块音频（`accept_waveform` → `decode_stream`），`PartialResult`（适配自 `get_result`）边说边出字，能量检测连续 800ms 低于阈值自动断句，松开空格收尾，ESC 取消并丢弃迟到终稿；5.6s 音频约 0.53s 解完（约 10 倍实时）。
+- **语音输出**：回复区永远显示全文，TTS 只念口播稿——短回答（≤2 句或 ≤300 字）全念；长回答念「首句 + 尾句 + 中间内容请查看回复区」；用户说「朗读/念一遍」走全文。
 - **TTS 工程细节**：本地 GPT-SoVITS `/tts`，`text_split_method=cut5` + `batch_size=8` + `parallel_infer=True`；帧级 RMS 静音压缩；`winsound` 异步起播 + 每 50ms 看取消事件，新问题 0.19s 内静音；「最新一条说了算」用递增 gen + cancel 事件打断旧任务。
 - **性能数字（能背成前后对比）**：启动/首响：4.72s → 1.78s；长句合成 75s → 4s；60 字长句约 7.67s → 2.5~3.5s；打断 0.19s 内静音。**每个数字都要能说「优化前卡在哪、优化后改了什么」**，否则不要主动抛数字。
 
@@ -1874,7 +1874,7 @@ HR 通常关心稳定性。答法：**先给可承诺的确定答案，再解释
 | 测试 | `pytest` 收集 **638** 项；口径 **637 passed + 1 skipped**；25 个 `test_*.py`（含 conftest 共 26 个文件），约 7k 行 |
 | 性能 | 启动/首响 4.72s→1.78s；长句合成 75s→4s；60 字约 7.67s→2.5~3.5s；打断 0.19s 内静音 |
 | Git | **39 commits**（旧简历写 37，已过时） |
-| 诚实边界 | 窗/立绘/Vosk/GPT-SoVITS 沿用旧工程并接入；Agent 循环、工具、Guard、记忆、评测从零写 |
+| 诚实边界 | 窗/立绘/Vosk 原型/GPT-SoVITS 沿用旧工程并接入（语音识别 12-28 自己动手从 Vosk 换成 sherpa-onnx 流式 Zipformer：适配器 + 模型加载 + 5 条新测试）；Agent 循环、工具、Guard、记忆、评测从零写 |
 
 **安全四道闸**：意图红线 → 敏感路径红线 → 12 步熔断 → 连续重复调用检测；外加 L3 人工确认 + `workspace/` 沙箱。
 
@@ -1949,7 +1949,7 @@ HR 通常关心稳定性。答法：**先给可承诺的确定答案，再解释
 | 23 | 讲一下 L1/L2/L3 权限和确认机制 | L1 只读直接做；L2 告知；L3 写文件/生成文档必须主线程确认，默认否、60s 超时拒绝、异常拒绝；ConfirmBridge 用 Event | 8.3 |
 | 24 | 安全护栏有哪些？消融结果说明什么？ | 意图红线、敏感路径红线、12 步熔断、重复调用检测；base 危险拦截 10/10，no_guard 只有 7/10，正常误拦 0 | 8.4 |
 | 25 | 记忆系统怎么设计？失败教训为什么不进 prompt？ | 短期 8 轮；长期 SQLite profile + FTS5（bigram+bm25 top1）；失败只进 failure_case 做复盘，防污染；向量默认关 | 8.5 |
-| 26 | 多模态链路怎么跑通？ | 热键截图→describe_image（qwen3-vl-plus）→失败 OCR 兜底→document_writer 出 docx/xlsx→TTS 口播；语音输入用 Vosk | 8.6 |
+| 26 | 多模态链路怎么跑通？ | 热键截图→describe_image（qwen3-vl-plus）→失败 OCR 兜底→document_writer 出 docx/xlsx→TTS 口播；语音输入用 sherpa-onnx 流式 Zipformer（原型 Vosk） | 8.6 |
 | 27 | 45 条评测和两组消融怎么讲？ | 5 类 45 条；base 93.3%、危险 100%、误拦 0；no_guard 88.9%/危险 70%；no_memory 84.4%/记忆 0/5 | 8.7 |
 | 28 | 桌面 Agent 的三个失败用例是什么？ | M04 多工具漏 read_file；F06 index.md 漏内容；MEM03 没走到 write_file、L3 未触发；不同失败不同修法 | 8.7 / 8.8 |
 | 29 | 从浏览器点击发消息到后端，全链路经过什么？ | Vue 组件→api 封装→Nginx→FastAPI 路由→依赖注入鉴权→Service/Agent→SQLAlchemy→PG/Redis→SSE 流回；带 X-Request-ID | 6.1 |

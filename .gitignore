@@ -20,6 +20,7 @@ workspace/
 
 # 模型与权重
 vosk-model/
+sherpa-model/
 *.bin
 *.safetensors
 *.pt

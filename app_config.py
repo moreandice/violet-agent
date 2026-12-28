@@ -26,7 +26,8 @@ LOG_DIR = DATA_DIR / "logs"
 CACHE_DIR = DATA_DIR / "cache"
 IMAGE_DIR = ROOT / "static" / "prep_png"
 TTS_OUTPUT_DIR = ROOT / "tts_output"
-VOSK_MODEL_DIR = ROOT / "vosk-model" / "vosk-model-small-cn-0.22"
+# 流式语音识别模型（sherpa-onnx 流式 Zipformer）：解压后的文件夹，内容不入库
+SHERPA_MODEL_DIR = ROOT / "sherpa-model" / "sherpa-onnx-streaming-zipformer-zh-int8-2025-06-30"
 # 文件工具的沙箱根目录：Agent 只能读写这里（tools/impl/files.py 的边界）
 WORKSPACE_DIR = ROOT / "workspace"
 # 截图目录（M4）：全局热键截出来的 PNG 落在这里，describe_image 只认这里 + 工作区
@@ -115,7 +116,7 @@ SCREENSHOT_KEEP = _integer("SCREENSHOT_KEEP", 30)
 # 全局截图热键：修饰键 ctrl / alt / shift / win + 一个键（字母、数字、F1-F24）
 SCREENSHOT_HOTKEY = _text("SCREENSHOT_HOTKEY", "ctrl+alt+s") or "ctrl+alt+s"
 
-# ===== 语音输入（M4-3）：Vosk 伪流式 + 能量静音端点 =====
+# ===== 语音输入（M4-3）：sherpa-onnx 流式 Zipformer + 能量静音端点 =====
 # 说完后连续静音多少毫秒自动断句（能量检测，不是 VAD；太小会被句中停顿打断）
 VOICE_SILENCE_MS = _integer("VOICE_SILENCE_MS", 800)
 # 单次收音最长多少秒（按住不放的兜底，到点强制出终稿）

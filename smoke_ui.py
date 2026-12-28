@@ -1,4 +1,4 @@
-"""离屏自检：不起真实窗口，验证 PyQt6 / 立绘 / Vosk / m2m100 都能加载。
+"""离屏自检：不起真实窗口，验证 PyQt6 / 立绘 / m2m100 都能加载。
 
 用法（项目根目录下）：
     .\.venv\Scripts\python.exe smoke_ui.py
@@ -249,7 +249,7 @@ def main() -> int:
     print("tts_fallback:", "OK" if fallback_ok else "FAIL")
 
     # 摘要播报 + 「音频能播了回复框才打字」：
-    #   ① 口播稿（summarize_for_tts）10.15 规则：短回答（≤2 句或≤100 字）整篇照念；
+    #   ① 口播稿（summarize_for_tts）10.15 规则：短回答（≤2 句或≤300 字，12.28 把字数线 100→300）整篇照念；
     #      长回答「首句 + 尾句 + 中间内容请查看回复区。」——只做整句抽取、不切半句（不补「…」）
     #   ② 回复区打字由 speak 的 on_play 触发（音频可播那一刻）；on_audio_finish 只兜底不重复打字
     captured: list[str] = []
@@ -271,7 +271,8 @@ def main() -> int:
         "已根据截图生成排障记录《报错记录.docx》。"
         "文件在 workspace 目录里，点产物卡片即可打开。"
     )
-    long_answer = "".join(f"第{i}句用来把预算撑爆，让摘要必须在句子边界停下来。" for i in range(1, 9))
+    # 16 句 ≈ 407 字 > 300 字线 → 走「首句 + 尾句」摘要分支（12.28 前 8 句 ≈ 200 字就够撑爆 100 字线）
+    long_answer = "".join(f"第{i}句用来把预算撑爆，让摘要必须在句子边界停下来。" for i in range(1, 17))
     chat_mod.speak = _auto_play_speak
     try:
         chat._on_reply(short_answer)
@@ -292,7 +293,7 @@ def main() -> int:
         trunc_ok = (
             len(captured) == 1
             and spoken.startswith("第1句")              # 首句：主题
-            and "第8句" in spoken                       # 尾句：没有小节标签 → 取最后一句
+            and "第16句" in spoken                      # 尾句：没有小节标签 → 取最后一句
             and "中间内容请查看回复区。" in spoken       # 有省略 → 提示去回复区看全文
             and "第4句" not in spoken                   # 中间句不念
             and "…" not in spoken                       # 不补省略号
