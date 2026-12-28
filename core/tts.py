@@ -20,6 +20,14 @@
 6. **新问题打断上一段**（2026-12-25 深夜二版，docs 10.13）：用户又问了新问题 → 正在念的
    那段立刻静音，队列里没轮到的旧回复直接作废，只念最新的这条。为此 play_audio() 改成
    「SND_ASYNC 起播 + 按 wav 时长自己等 + 盯 cancel 事件」—— winsound 的同步播放掐不断。
+7. **念得顺**（2026-12-28）：① `_clean_for_tts()` 去掉引号 / 括号这类只给眼睛看的符号
+   （只删符号、保留里面的字）—— GPT-SoVITS 的前端会拿 “” 当停连，句子里一个引号就能把
+   一句劈成两半，客户端按 。！？ 切、服务端按标点切，两边对不上就是卡顿 / 破音；
+   ② `_merge_short_sentences()` 把断句后的 ≤3 字碎片粘回相邻长句，别让碎片单独送合成
+   （每块碎片模型都要「收一次尾」，听感一顿一顿）；③ `speed_factor` 回到 1.0：服务端
+   非 1.0 走的是 F.interpolate 线性重采样变速，会变调 / 发电子音，还绕开并行的 vits 分支。
+   合成参数集中在 `TTS_SYNTH_PARAMS`，缓存 key 带 `TTS_CACHE_VERSION` + 整份参数：
+   改参数 / 改清洗就自动换新 key，不会把旧参数的音频当新结果播出来。
 """
 
 import sys
@@ -32,6 +40,7 @@ import threading
 import re
 import base64
 import hashlib
+import json
 import shutil
 import time
 from dotenv import load_dotenv
@@ -165,6 +174,44 @@ def _split_sentences(text: str) -> list:
     parts = re.split(r'(?<=[。！？])', text)
     return [p.strip() for p in parts if p.strip()]
 
+
+# 只给眼睛看的符号：引号 / 括号。GPT-SoVITS 的前端拿它们当停连，句子里一个 “” 就能把
+# 一句劈成两段；里面的字是要念的，所以只删符号、不删内容。直单引号 ' 不动（don't 靠它）。
+_TTS_NOISE_RE = re.compile(r'[“”‘’「」『』（）()【】\[\]《》〈〉"]')
+
+
+def _clean_for_tts(text: str) -> str:
+    """念之前先洗一遍：去掉引号 / 括号（保留里面的字），多余空白折成一个空格。
+
+    幂等：洗过的文本再洗一次结果不变，所以 synthesize() 里再调一次也安全。
+    """
+    cleaned = _TTS_NOISE_RE.sub("", str(text or ""))
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    return cleaned.strip()
+
+
+def _merge_short_sentences(parts: list, min_len: int = 4) -> list:
+    """把断句后的短碎片（< min_len 字，即原来的 ≤3 字）粘回相邻长句。
+
+    碎片单独送合成时，模型每句都要收一次尾，听感是「一句一顿」；粘到下一句（或上一句
+    尾巴）只是多几个字，换回连贯。整段全是短句（如「好。嗯。」）时返回 []，调用方跳过合成。
+    """
+    merged = []
+    pending = ""
+    for part in parts:
+        part = (part or "").strip()
+        if not part:
+            continue
+        if len(part) < min_len:
+            pending += part          # 先攒着：等下一句长句来了一起送，或粘到上一句尾巴
+            continue
+        merged.append(pending + part)
+        pending = ""
+    if pending and merged:
+        merged[-1] += pending
+        pending = ""
+    return merged if not pending else []
+
 def _translate_zh_to_ja(raw_text: str):
     raw_text_fix = raw_text
     try:
@@ -201,8 +248,40 @@ def greeting_audio_path(lang: str) -> str:
     """固定问候音频的永久路径：tts_output/permanent/greeting_{lang}.wav（目前只有 zh 一版）"""
     return os.path.join(PERMANENT_DIR, f"greeting_{lang}.wav")
 
+# ---- 合成参数：payload 与缓存 key 共用这一份 ----
+# 调参只改这里：缓存 key 把整份参数算进去，改了就自动换新 key，不会拿旧参数的音频冒充新结果。
+TTS_SYNTH_PARAMS = {
+    "top_k": 10,
+    "top_p": 0.7,
+    "temperature": 0.6,
+    # ---- 合成提速（2026-12-25 实测，数据见 docs 10.10）----
+    # 瓶颈是 T2S 自回归解码（60 字长句里占 ~6s / 共 ~8s），把一句话切开并行解码：
+    #   cut5：按标点切成小句。旧值 cut2 是「凑 50 字一切」，一句话 60 字根本不切 → 只能逐 token 串着编
+    #   batch_size 8：切出来的小句进同一个 batch 并行解码（同一句 60 字：batch1 6.3s → batch8 ~1.5s）
+    #   fragment_interval 0.1：小句之间补的静音。服务端默认 0.3s × 7 个缝 = 2.1s，听感发空
+    #   parallel_infer True：服务端默认值，显式写上；关掉就退回逐条解码（实测 7.96s，白切）
+    # 代价：每个小句独立收尾，整段音频比不切长 20-30%（听到的是「一句一顿」的慢语速）；
+    #       若哪天觉得停顿碎，先把 text_split_method 调回 "cut2" 对比听感，不要动别的一起调。
+    "text_split_method": "cut5",
+    "batch_size": 8,
+    "fragment_interval": 0.1,
+    "parallel_infer": True,
+    # speed_factor 留在 1.0：服务端对非 1.0 走的是 F.interpolate 线性重采样变速
+    # （GPT_SoVITS/module/models.py），会变调、带电子音，还绕开 1.0 才有的并行 vits 分支。
+    # 提速靠上面的 cut5 + batch8，不靠改语速。
+    "speed_factor": 1.0,
+    "media_type": "wav",
+}
+
+# 缓存版本：文本清洗 / 断句合并 / 合成参数一变就把它 +1，旧缓存自动失效。
+# 旧文件留着不碍事（只是占空间）；permanent/ 里的固定问候不归这里管、不会被清掉。
+TTS_CACHE_VERSION = "v2"
+
+
 def _tts_cache_path(text: str, lang: str) -> str:
-    key = hashlib.md5(f"{text}|{lang}|{PROMPT_TEXT}|{REF_AUDIO}".encode()).hexdigest()
+    params = json.dumps(TTS_SYNTH_PARAMS, sort_keys=True, ensure_ascii=False)
+    raw = f"{TTS_CACHE_VERSION}|{text}|{lang}|{PROMPT_TEXT}|{REF_AUDIO}|{params}"
+    key = hashlib.md5(raw.encode("utf-8")).hexdigest()
     return os.path.join(CACHE_DIR, f"{key}.wav")
 
 # ===== 长句「念到一半卡住」：把句中过长的静音压短 =====
@@ -312,6 +391,7 @@ def synthesize(text: str, lang: str, use_cache: bool = True) -> str | None:
     连接失败且服务还在冷启动窗口内：等它就绪（预算见 TTS_READY_TIMEOUT）再重试一次 ——
     这样"刚启动就问了一句"不会再直接掉进降级分支。
     """
+    text = _clean_for_tts(text)   # 直接调 synthesize 的也不再带引号/括号进去
     cached = _tts_cache_path(text, lang)
     if use_cache and os.path.exists(cached):
         _log(f"[TTS缓存命中] {text[:10]}...")
@@ -323,23 +403,7 @@ def synthesize(text: str, lang: str, use_cache: bool = True) -> str | None:
         "ref_audio_path": REF_AUDIO,
         "prompt_text": PROMPT_TEXT,
         "prompt_lang": PROMPT_LANG,
-        "top_k": 10,
-        "top_p": 0.7,
-        "temperature": 0.6,
-        # ---- 合成提速（2026-12-25 实测，数据见 docs 10.10）----
-        # 瓶颈是 T2S 自回归解码（60 字长句里占 ~6s / 共 ~8s），把一句话切开并行解码：
-        #   cut5：按标点切成小句。旧值 cut2 是「凑 50 字一切」，一句话 60 字根本不切 → 只能逐 token 串着编
-        #   batch_size 8：切出来的小句进同一个 batch 并行解码（同一句 60 字：batch1 6.3s → batch8 ~1.5s）
-        #   fragment_interval 0.1：小句之间补的静音。服务端默认 0.3s × 7 个缝 = 2.1s，听感发空
-        #   parallel_infer True：服务端默认值，显式写上；关掉就退回逐条解码（实测 7.96s，白切）
-        # 代价：每个小句独立收尾，整段音频比不切长 20-30%（听到的是「一句一顿」的慢语速）；
-        #       若哪天觉得停顿碎，先把 text_split_method 调回 "cut2" 对比听感，不要动别的一起调。
-        "text_split_method": "cut5",
-        "batch_size": 8,
-        "fragment_interval": 0.1,
-        "parallel_infer": True,
-        "speed_factor": 1.15,
-        "media_type": "wav",
+        **TTS_SYNTH_PARAMS,   # 参数定义在上面的 TTS_SYNTH_PARAMS，改一处即可
     }
     resp = None
     for attempt in (1, 2):
@@ -691,10 +755,8 @@ def _run_speak_job(job: dict) -> None:
     cancel = job.get("cancel") or threading.Event()
     _IS_PLAYING = True
     try:
-        target_text, actual_lang = translate_for_tts(text, lang)
-        sentence_list = [
-            s.strip() for s in _split_sentences(target_text) if len(s.strip()) > 3
-        ]
+        target_text, actual_lang = translate_for_tts(_clean_for_tts(text), lang)
+        sentence_list = _merge_short_sentences(_split_sentences(target_text))
         if not sentence_list:
             _log("[TTS]过滤之后没有有效句子，跳过合成")
             return

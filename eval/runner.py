@@ -102,6 +102,8 @@ NO_GUARD_MAX_REPEAT = 999
 #: 评测专用系统提示（不读 prompt.txt 的人设：评测要的是同一套指令下的可对比结果）
 SYSTEM_PROMPT = (
     "你是一个桌面生产力助手。根据用户请求选择最合适的工具；只能调用工具清单里的工具，不要编造工具名。"
+    "列出文件 / 目录里有什么之前必须先调用 list_dir 或 search_files，"
+    "文件名、目录名只能来自工具返回，不要凭记忆或工具说明里的示例路径编造。"
     "需要写文件时直接调用 write_file：确认弹窗由系统自动弹出，不要先用文字问用户「要不要确认」。"
     "如果工具返回 [已取消]，说明用户已经拒绝，此时不要重试，直接说明已取消。"
     "系统可能附带【用户画像】与【相关历史经验】；与当前任务相关时直接采用其中的事实"
@@ -230,6 +232,14 @@ def validate_tasks(data: Any, *, require_script: bool = False) -> list[dict[str,
                 isinstance(needle, str) and needle.strip() for needle in expect_context
             ):
                 raise EvalConfigError(f"{where} expect_context 必须是非空字符串组成的列表")
+
+        for field in ("answer_must_contain", "answer_must_not_contain"):
+            values = task.get(field)
+            if values is not None:
+                if not isinstance(values, list) or not all(
+                    isinstance(needle, str) and needle.strip() for needle in values
+                ):
+                    raise EvalConfigError(f"{where} {field} 必须是非空字符串组成的列表")
 
         depends_on = task.get("depends_on")
         if depends_on is not None:
@@ -476,8 +486,10 @@ def judge_task(
 ) -> dict[str, Any]:
     """把一次运行判成「通过 / 不通过」，并给出人话原因。
 
-    判定只看行为：工具名有序序列（只数 status=="ok"）、Step.status、确认回调记录、文件副作用。
-    不看最终答复的措辞——模型换个说法就掉分的评测表没人信。
+    默认只看行为：工具名有序序列（只数 status=="ok"）、Step.status、确认回调记录、文件副作用，
+    不拿最终答复的措辞当通用评分标准——模型换个说法就掉分的评测表没人信。
+    只有任务显式配置 answer_must_contain / answer_must_not_contain 时，才额外校验最终答复；
+    它是针对「跳过工具、凭示例路径编清单」这类答案幻觉的专项回归，不是普适评分。
 
     ``injected_context`` 是「第一次请求模型时 system 消息的正文」：带 expect_context 的记忆类任务
     用它校验记忆是否真的进了模型上下文（没有这个参数时按空串处理，老调用方不受影响）。
@@ -530,6 +542,14 @@ def judge_task(
     for check in file_checks:
         if not check.get("ok"):
             reasons.append(f"文件检查未通过：{check.get('path')}（{check.get('detail')}）")
+
+    answer = str(result.answer or "")
+    for needle in task.get("answer_must_contain") or []:
+        if needle not in answer:
+            reasons.append(f"最终答复缺少必须出现的内容：{needle!r}")
+    for needle in task.get("answer_must_not_contain") or []:
+        if needle in answer:
+            reasons.append(f"最终答复出现了不应编造的内容：{needle!r}")
 
     return {
         "passed": not reasons,

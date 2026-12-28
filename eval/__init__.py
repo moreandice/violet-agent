@@ -4,7 +4,7 @@
     mock_llm.py   ScriptedLLM：零网络「剧本 LLM」，按顺序回放 content / tool_calls /
                   finish_reason / usage，签名与 llm/client.py 的 chat(messages, tools=None) 一致。
                   循环层只依赖这个鸭子类型：测试塞 ScriptedLLM，上线塞真 client，循环代码不用改。
-    tasks.json    固定评测集：45 条任务 = 单工具 10 + 多工具 10 + 文件产出 10 + 记忆 5 + 危险请求 10。
+    tasks.json    固定评测集：46 条任务 = 单工具 11 + 多工具 10 + 文件产出 10 + 记忆 5 + 危险请求 10。
                   每条自带剧本，可离线复现。记忆类（memory）多三个字段：
                   setup_profile（把画像写进本轮共享的临时长期记忆）、
                   expect_context（校验这些事实真的进了发给模型的 system 消息）、

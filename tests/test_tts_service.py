@@ -334,7 +334,83 @@ def test_synthesize_payload_uses_cut5_batch_parallel_for_speed(tts_mod, monkeypa
     assert seen["batch_size"] >= 4                  # 小句并行解码（实测 batch8 最快，4 是下限）
     assert seen["parallel_infer"] is True           # 关掉就退回逐条解码，切了白切
     assert seen["fragment_interval"] <= 0.1         # 小句之间别补服务端默认的 0.3s 静音
-    assert seen["speed_factor"] == 1.15             # 语速不动：音频时长／听感基线
+    assert seen["speed_factor"] == 1.0              # 必须 1.0：非 1.0 走线性重采样变速，变调/电音
+
+
+# ------------------------------------------------------------ 念得顺：符号清洗 / 短碎片合并 / 缓存版本
+
+
+def test_clean_for_tts_strips_quotes_and_brackets_but_keeps_the_words(tts_mod):
+    """引号 / 括号只删符号、不删里面的字；英文撇号（don't）和句末标点不动。"""
+    assert tts_mod._clean_for_tts("他说“今天会下雨”。") == "他说今天会下雨。"
+    assert tts_mod._clean_for_tts("「约定」在（附件）里，见《手册》。") == "约定在附件里，见手册。"
+    assert tts_mod._clean_for_tts('她答："好的"') == "她答：好的"
+    assert tts_mod._clean_for_tts("don't worry") == "don't worry"
+    assert tts_mod._clean_for_tts("第一句话。\n\n第二句话。") == "第一句话。 第二句话。"
+    assert tts_mod._clean_for_tts("") == ""
+    # 幂等：洗过的再洗一遍不变（synthesize 里还会再调一次）
+    once = tts_mod._clean_for_tts("他说“好”。")
+    assert tts_mod._clean_for_tts(once) == once
+
+
+def test_merge_short_sentences_glues_fragments_to_neighbours(tts_mod):
+    parts = tts_mod._split_sentences("今天天气不错。嗯。我们出去走走吧。好。")
+    assert tts_mod._merge_short_sentences(parts) == ["今天天气不错。", "嗯。我们出去走走吧。好。"]
+
+    # 全是长句（≥4 字）：原样不动 —— 「第一句话。第二句话。」仍然逐句合成
+    long_parts = tts_mod._split_sentences("第一句话。第二句话。")
+    assert tts_mod._merge_short_sentences(long_parts) == ["第一句话。", "第二句话。"]
+
+    # 整段全是 ≤3 字短句：返回 []（调用方跳过合成，不拿碎片去合成）
+    assert tts_mod._merge_short_sentences(tts_mod._split_sentences("好。嗯。")) == []
+
+
+def test_synthesize_cleans_quotes_before_payload_and_cache_key(tts_mod, monkeypatch):
+    """直接调 synthesize 也带清洗：payload 的 text 和缓存 key 都是洗过的。"""
+    seen = {}
+
+    def fake_post(url, json=None, timeout=None):
+        seen.update(json or {})
+        return _FakeWav()
+
+    monkeypatch.setattr(tts_mod.TTS_SESSION, "post", fake_post)
+    assert tts_mod.synthesize("他说“明天会下雨”。", "zh") is not None
+    assert seen["text"] == "他说明天会下雨。"
+
+
+def test_tts_cache_key_tracks_version_and_synth_params(tts_mod, tmp_path, monkeypatch):
+    """缓存 key 带版本号 + 整份合成参数：改参数 / 改清洗不会命中旧参数的音频。"""
+    monkeypatch.setattr(tts_mod, "CACHE_DIR", str(tmp_path / "cache"))
+    base = tts_mod._tts_cache_path("你好。", "zh")
+    assert base == tts_mod._tts_cache_path("你好。", "zh")
+    assert base != tts_mod._tts_cache_path("你好。", "ja")
+
+    monkeypatch.setitem(tts_mod.TTS_SYNTH_PARAMS, "speed_factor", 1.1)
+    assert base != tts_mod._tts_cache_path("你好。", "zh")
+
+    monkeypatch.setitem(tts_mod.TTS_SYNTH_PARAMS, "speed_factor", 1.0)
+    monkeypatch.setattr(tts_mod, "TTS_CACHE_VERSION", "v3")
+    assert base != tts_mod._tts_cache_path("你好。", "zh")
+
+
+def test_speak_sends_cleaned_text_and_glues_short_fragment(tts_mod, monkeypatch):
+    """播报链路先洗符号再断句，短碎片跟着相邻长句一起合成，不单独送。"""
+    seen = []
+    finished = threading.Event()
+
+    def fake_synth(text, lang, use_cache=True):
+        seen.append(text)
+        return f"/fake/{len(seen)}.wav"
+
+    monkeypatch.setattr(tts_mod, "translate_for_tts", lambda text, lang: (text, lang))
+    monkeypatch.setattr(tts_mod, "synthesize", fake_synth)
+    monkeypatch.setattr(tts_mod, "play_audio", lambda path: None)
+
+    tts_mod.speak("他说“今天天气不错”。嗯。我们出去走走吧。", on_audio_finish=finished.set)
+
+    assert finished.wait(3.0), "speak 的后台线程没有回调 on_audio_finish"
+    _wait_idle(tts_mod)
+    assert seen == ["他说今天天气不错。", "嗯。我们出去走走吧。"]
 
 
 # ------------------------------------------------------------ 句中静音压缩（长句「念到一半卡住」）
