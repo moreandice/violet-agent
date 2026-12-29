@@ -56,6 +56,7 @@ from ui.workers import AgentWorker, ConfirmBridge
 from voice_input import cancel_listening, start_listening, stop_listening
 
 TYPEWRITER_INTERVAL_MS = 50  # 每 50ms 打一个字
+GREETING_IDLE_DELAY_MS = 2000  # 问候播完后保持说话立绘 2s，再回待机，避免尾音一停就跳图
 SCREENSHOT_DELAY_MS = 200  # 先藏窗口，等桌面合成器重绘完再抓屏（太短可能把助手自己截进去）
 IDLE_INPUT_PLACEHOLDER = "输入对话，空格语音 | /ja日语 /zh汉语 | 截图 Ctrl+Alt+S / Ctrl+V贴图"
 SCREENSHOT_READY_PLACEHOLDER = "截图已就绪：输入问题后回车（空着直接回车用默认问题）"
@@ -788,8 +789,8 @@ class ChatWindow(QMainWindow):
         self.mascot_win.switch_talk()
 
     def _on_greeting_finished(self) -> None:
-        """主线程槽：问候播完 → 立绘回「待机」。"""
-        self.mascot_win.reset_idle()
+        """主线程槽：问候播完 → 先保留一小段说话立绘，再回「待机」。"""
+        self.mascot_win.hold_talk(GREETING_IDLE_DELAY_MS)
 
     def _typewriter(self, prefix: str, full: str, idx: int) -> None:
         if idx == 0:

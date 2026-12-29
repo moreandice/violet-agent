@@ -190,14 +190,29 @@ class DesktopMascot(QMainWindow):
                 pass
         self._talk_timer = None
 
-    def switch_talk(self, text: str = "") -> None:
+    def _start_talk_timer(self, hold_ms: int) -> None:
+        """重新计时：保持说话立绘 hold_ms 毫秒后再回待机。"""
         self._stop_timer()
-        self._mode = "talk"
-        self._apply_mode()
         self._talk_timer = QTimer(self)
         self._talk_timer.setSingleShot(True)
-        self._talk_timer.timeout.connect(self.reset_idle)
-        self._talk_timer.start(TALK_HOLD_MS)
+        self._talk_timer.timeout.connect(self._on_talk_timer)
+        self._talk_timer.start(hold_ms)
+
+    def _on_talk_timer(self) -> None:
+        # 防御：计时期间如果已经切到思考 / 退出，不能再被旧计时器拉回待机。
+        if self._mode == "talk":
+            self.reset_idle()
+
+    def switch_talk(self, text: str = "") -> None:
+        self._mode = "talk"
+        self._apply_mode()
+        self._start_talk_timer(TALK_HOLD_MS)
+
+    def hold_talk(self, hold_ms: int) -> None:
+        """说话音频结束后先保持「说话」立绘一小段，再回待机，避免声音一停就跳图。"""
+        if self._mode != "talk" or self.is_sleep:
+            return
+        self._start_talk_timer(hold_ms)
 
     def switch_exit(self) -> None:
         self._stop_timer()

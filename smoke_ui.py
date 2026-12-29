@@ -24,7 +24,7 @@ def main() -> int:
     app = QApplication(sys.argv)
 
     from ui.mascot_window import DesktopMascot
-    from ui.chat_window import ChatWindow
+    from ui.chat_window import ChatWindow, GREETING_IDLE_DELAY_MS
 
     mascot = DesktopMascot()
     mascot.show()
@@ -45,7 +45,7 @@ def main() -> int:
 
     # 开机问候 → 立绘（走 ChatWindow 的信号，验证 main 里挂上去的那条链）：
     #   greeting_started → 主线程槽 switch_talk() → 贴 pix_talk；
-    #   greeting_finished → reset_idle() → 贴回 pix_idle；
+    #   greeting_finished → 先多保持一小段说话立绘，延迟结束后再贴回 pix_idle；
     #   而且「说话期间天气查回来了（reload_all_pixmap）」不能把立绘闪回待机。
     from PyQt6.QtTest import QTest
 
@@ -60,8 +60,13 @@ def main() -> int:
     greet_hold_ok = _shown() == mascot.pix_talk.cacheKey()   # 说话中重载立绘 → 仍是「说话」
     chat.greeting_finished.emit()
     QTest.qWait(50)
+    greet_linger_ok = _shown() == mascot.pix_talk.cacheKey()   # 刚播完不能立刻跳回待机
+    QTest.qWait(GREETING_IDLE_DELAY_MS + 150)
     greet_idle_ok = _shown() == mascot.pix_idle.cacheKey()
-    print("greeting_sprite:", "OK" if (greet_talk_ok and greet_hold_ok and greet_idle_ok) else "FAIL")
+    print(
+        "greeting_sprite:",
+        "OK" if (greet_talk_ok and greet_hold_ok and greet_linger_ok and greet_idle_ok) else "FAIL",
+    )
 
     # 侧栏渲染验收：五种 Step 状态都必须能显示（走 ChatWindow 的槽，验证路由）
     demo_steps = [
