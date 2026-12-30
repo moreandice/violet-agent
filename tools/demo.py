@@ -171,7 +171,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         trial('list_dir(path=".")', list_dir.safe_run({"path": "."}), True)
         trial('read_file(path="notes/todo.md")', read_file.safe_run({"path": "notes/todo.md"}), True)
-        trial('search_files(keyword="TODO")', search_files.safe_run({"keyword": "TODO"}), True)
+        trial('search_files(keyword="todo")', search_files.safe_run({"keyword": "todo"}), True)
         trial(
             'search_files(keyword="查无此词")   ← 搜索成功但没命中：ok=True，不是错误',
             search_files.safe_run({"keyword": "查无此词"}),
@@ -307,7 +307,7 @@ def main(argv: list[str] | None = None) -> int:
             False,
             "resolve() 之后看最终落点，不在沙箱根里就拒绝",
         )
-        trial("绝对路径：list_dir({'path': 'D:/Windows'})", list_dir.safe_run({"path": "D:/Windows"}), False)
+        trial("其他盘绝对路径：list_dir({'path': 'C:/Windows'})", list_dir.safe_run({"path": "C:/Windows"}), False)
         trial(
             "缺参：ocr_image({})",
             OcrImageTool(screenshot_dir=base, workspace_dir=base, engine=_fake_ocr_engine).safe_run({}),

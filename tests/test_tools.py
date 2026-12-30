@@ -21,7 +21,7 @@ from pydantic import BaseModel
 
 from tools.base import BaseTool, ToolResult, clip
 from tools.impl import build_registry
-from tools.impl import web
+from tools.impl import files, web
 from tools.impl.files import ListDirTool, ReadFileTool, SearchFilesTool, WriteFileTool
 from tools.impl.web import (
     GetWeatherTool,
@@ -295,6 +295,26 @@ def test_list_dir_rejects_traversal(root):
     assert "越出工作区边界" in res.error
 
 
+def test_list_dir_can_access_allowed_drive_absolute_path(root, tmp_path, monkeypatch):
+    """D 盘绝对路径可以列出目录；相对路径和工作区边界保持原样。"""
+    drive = tmp_path.drive.rstrip(":").upper()
+    if not drive:
+        pytest.skip("盘符规则只在 Windows 上适用")
+    monkeypatch.setattr(files, "_ALLOWED_DRIVE", drive)
+
+    external = tmp_path / "outside_workspace"
+    external.mkdir()
+    (external / "sub").mkdir()
+    (external / "a.txt").write_text("x", encoding="utf-8")
+    expected = external.resolve().as_posix()
+
+    res = ListDirTool(root).safe_run({"path": expected})
+    assert res.ok, res.error
+    assert f"目录 {expected}" in res.output
+    assert "[目录] sub/" in res.output
+    assert "[文件] a.txt  (1 B)" in res.output
+
+
 # ------------------------------------------------------------ files: read_file
 
 
@@ -517,22 +537,25 @@ def test_read_file_binary_unsupported_formats_give_conversion_hint(root):
 # ------------------------------------------------------------ files: search_files
 
 
-def test_search_files_matches_name_and_content_case_insensitively(root):
+def test_search_files_matches_filename_only_and_returns_paths(root):
     (root / "notes").mkdir()
-    (root / "notes" / "Report.md").write_text("Alpha line\nbeta\n", encoding="utf-8")
+    (root / "notes" / "Alpha_Report.md").write_text("beta\n", encoding="utf-8")
     (root / "other.txt").write_text("nothing ALPHA here\n", encoding="utf-8")
     (root / "Meeting_Plan.md").write_text("no body match", encoding="utf-8")
-    (root / ".hidden.txt").write_text("alpha hidden", encoding="utf-8")
+    (root / ".alpha_hidden.txt").write_text("hidden", encoding="utf-8")
 
     res = SearchFilesTool(root).safe_run({"keyword": "ALPHA"})
     assert res.ok
-    assert "notes/Report.md:1" in res.output
-    assert "other.txt:1" in res.output
-    assert ".hidden.txt" not in res.output
+    assert "notes/Alpha_Report.md" in res.output
+    assert "other.txt" not in res.output          # 只匹配文件名，不再搜正文
+    assert "Alpha_Report.md:1" not in res.output  # 不返回行号
+    assert "[内容]" not in res.output             # 不返回正文片段
+    assert "[文件名]" not in res.output           # 命中列表每行只有路径
+    assert ".alpha_hidden.txt" not in res.output  # 隐藏项不扫
 
     res = SearchFilesTool(root).safe_run({"keyword": "meeting"})
     assert res.ok
-    assert "[文件名] Meeting_Plan.md" in res.output
+    assert "Meeting_Plan.md" in res.output
 
 
 def test_search_files_no_hit_is_success_not_failure(root):
@@ -543,14 +566,16 @@ def test_search_files_no_hit_is_success_not_failure(root):
 
 
 def test_search_files_respects_max_results_and_rejects_bad_path(root):
-    (root / "a.txt").write_text("needle 1\nneedle 2\n", encoding="utf-8")
-    (root / "b.txt").write_text("needle 3\n", encoding="utf-8")
+    (root / "a_needle.txt").write_text("x", encoding="utf-8")
+    (root / "b_needle.txt").write_text("y", encoding="utf-8")
 
     res = SearchFilesTool(root).safe_run({"keyword": "needle", "max_results": 1})
     assert res.ok
+    assert "a_needle.txt" in res.output
+    assert "b_needle.txt" not in res.output
     assert "已达返回上限 1 条" in res.output
 
-    res = SearchFilesTool(root).safe_run({"keyword": "needle", "path": "a.txt"})
+    res = SearchFilesTool(root).safe_run({"keyword": "needle", "path": "a_needle.txt"})
     assert not res.ok
     assert "是文件不是目录" in res.error
 
@@ -561,6 +586,93 @@ def test_search_files_respects_max_results_and_rejects_bad_path(root):
     res = SearchFilesTool(root).safe_run({})
     assert not res.ok
     assert "参数校验失败" in res.error
+
+
+def test_search_and_read_file_can_access_allowed_drive_absolute_path(root, tmp_path, monkeypatch):
+    """工作区之外只开放配置的盘（默认 D）；绝对路径必须完整，命中只回路径，read_file 能接着读。"""
+    drive = tmp_path.drive.rstrip(":").upper()
+    if not drive:
+        pytest.skip("盘符规则只在 Windows 上适用")
+    monkeypatch.setattr(files, "_ALLOWED_DRIVE", drive)
+
+    external = tmp_path / "outside_workspace"
+    external.mkdir()
+    target = external / "Needle_Doc.txt"
+    target.write_text("secret body line\n", encoding="utf-8")
+    expected = target.resolve().as_posix()
+
+    res = SearchFilesTool(root).safe_run({"keyword": "needle", "path": str(external)})
+    assert res.ok, res.error
+    assert expected in res.output
+    assert "secret body" not in res.output
+
+    read = ReadFileTool(root).safe_run({"path": expected})
+    assert read.ok, read.error
+    assert "secret body line" in read.output
+    assert expected in read.output
+
+
+def test_list_read_and_search_reject_other_drive_absolute_path(root, tmp_path, monkeypatch):
+    current = tmp_path.drive.rstrip(":").upper()
+    denied = "Q" if current != "Q" else "Z"
+    monkeypatch.setattr(files, "_ALLOWED_DRIVE", denied)
+
+    external = tmp_path / "outside_workspace"
+    external.mkdir()
+    target = external / "x.txt"
+    target.write_text("nope", encoding="utf-8")
+
+    listed = ListDirTool(root).safe_run({"path": str(external)})
+    assert not listed.ok
+    assert f"{denied} 盘" in listed.error
+
+    read = ReadFileTool(root).safe_run({"path": str(target)})
+    assert not read.ok
+    assert f"{denied} 盘" in read.error
+
+    searched = SearchFilesTool(root).safe_run({"keyword": "x", "path": str(external)})
+    assert not searched.ok
+    assert f"{denied} 盘" in searched.error
+
+
+def test_absolute_path_inside_workspace_is_always_readable(root, tmp_path, monkeypatch):
+    current = tmp_path.drive.rstrip(":").upper()
+    monkeypatch.setattr(files, "_ALLOWED_DRIVE", "Q" if current != "Q" else "Z")
+    target = root / "notes.txt"
+    target.write_text("inside workspace\n", encoding="utf-8")
+
+    res = ReadFileTool(root).safe_run({"path": str(target)})
+    assert res.ok, res.error
+    assert "inside workspace" in res.output
+
+
+def test_search_files_does_not_follow_windows_junction(root, tmp_path, monkeypatch):
+    """Windows 的 junction 在 Python 3.10 里 is_symlink() 为 False：搜索不能跟进去。"""
+    import os
+    import subprocess
+
+    if os.name != "nt":
+        pytest.skip("仅 Windows 有目录联接点")
+    drive = tmp_path.drive.rstrip(":").upper()
+    monkeypatch.setattr(files, "_ALLOWED_DRIVE", drive)
+
+    external = tmp_path / "junction_case"
+    real_dir = external / "real"
+    real_dir.mkdir(parents=True)
+    (real_dir / "needle.txt").write_text("x", encoding="utf-8")
+    link = external / "link"
+    created = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link), str(real_dir)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if created.returncode != 0:
+        pytest.skip(f"当前环境不能创建目录联接点：{created.stderr.strip()}")
+
+    res = SearchFilesTool(root).safe_run({"keyword": "needle", "path": str(external)})
+    assert res.ok, res.error
+    assert res.output.count("needle.txt") == 1  # 只命中 real 下的真文件，没有跟 link 重复
 
 
 # ------------------------------------------------------------ files: write_file

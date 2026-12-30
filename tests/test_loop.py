@@ -690,7 +690,7 @@ class BrokenMemory:
 def test_long_term_memory_injects_profile_and_experience_into_system(tmp_path):
     mem = LongTermMemory(tmp_path / "memory.db")
     try:
-        mem.set_profile("称呼", "小明")
+        mem.set_profile("用户", "小明")
         mem.remember(
             "查一下襄阳今天的天气",
             [
@@ -714,7 +714,7 @@ def test_long_term_memory_injects_profile_and_experience_into_system(tmp_path):
         system = llm.requests[0]["messages"][0]
         assert system["role"] == "system"
         assert system["content"].startswith("你是助手。\n\n" + MEMORY_SECTION_TITLE)
-        assert "称呼=小明" in system["content"]
+        assert "用户=小明" in system["content"]
         assert "历史任务：查一下襄阳今天的天气" in system["content"]
         assert "get_weather" in system["content"]
         # 记忆块挂在 system 里，不伪造 user 消息：当前任务仍是唯一一条 user
@@ -731,7 +731,7 @@ def test_long_term_memory_injects_profile_and_experience_into_system(tmp_path):
 def test_memory_block_alone_becomes_the_system_message_when_no_prompt(tmp_path):
     mem = LongTermMemory(tmp_path / "memory.db")
     try:
-        mem.set_profile("称呼", "小明")
+        mem.set_profile("用户", "小明")
         llm = ScriptedLLM([reply_text("你好，小明")])
         loop = AgentLoop(llm, make_registry(), memory=mem)
 
@@ -740,7 +740,7 @@ def test_memory_block_alone_becomes_the_system_message_when_no_prompt(tmp_path):
         first = llm.requests[0]["messages"][0]
         assert first["role"] == "system"
         assert first["content"].startswith(MEMORY_SECTION_TITLE)
-        assert "称呼=小明" in first["content"]
+        assert "用户=小明" in first["content"]
     finally:
         mem.close()
 

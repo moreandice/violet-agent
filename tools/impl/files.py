@@ -2,9 +2,11 @@
 
 三条设计主线（面试可讲）：
 
-1. **沙箱边界**：四个工具都只能碰「工作区根目录」（app_config.WORKSPACE_DIR）。
-   模型给的是相对路径，统一经 ``_resolve()``：先 ``Path.resolve()`` 消掉 ``..`` 与符号链接，
-   再确认结果仍在根目录里面；绝对路径、盘符、越界的 ``..`` 一律拒绝并回一句人话。
+1. **沙箱边界**：默认边界是「工作区根目录」（app_config.WORKSPACE_DIR）。
+   write_file 只碰工作区；list_dir / read_file / search_files 的相对路径也按工作区解析，
+   只有显式传入 D 盘绝对路径（如 ``D:/Downloads``）才放行到 D 盘（只读）。
+   路径统一经 ``_resolve()`` / ``_resolve_readable()``：先 ``Path.resolve()`` 消掉 ``..``、符号链接
+   与目录联接点，再确认最终落点仍在允许范围内；越界路径一律拒绝并回一句人话。
    只靠「提示词里叫模型别乱来」不叫安全边界。
 
 2. **读要有上限，写要留后路**：
@@ -20,7 +22,8 @@
 
 3. **失败/空结果的语义**：路径越界、文件不存在、是目录、二进制、编码不认识 —— 都是
    ``ok=False`` + 「哪里错 + 下一步怎么办」；search_files 查不到命中是 ``ok=True``
-   （搜索成功，只是没结果），这两件事不能混。
+   （搜索成功，只是没结果），这两件事不能混。search_files 只按文件名匹配、只返回路径，
+   不读文件正文，因此扫 D 盘这类大目录也快，也不会把文件内容带进上下文。
 
 write_file 的 permission 是 L3：``BaseTool.requires_confirmation`` 会自动为 True，
 由 Agent 循环在执行前弹确认（本文件不弹窗、不判断确认，那是循环层的职责）。
@@ -30,6 +33,9 @@ from __future__ import annotations
 
 import io
 import os
+import stat
+import time
+from collections import deque
 from pathlib import Path
 from typing import Any, Literal
 
@@ -43,9 +49,11 @@ _ENTRY_LIMIT = 200                     # list_dir 最多列多少项
 _MAX_READ_BYTES = 2 * 1024 * 1024      # read_file 单文件最大字节数
 _CHAR_BUDGET = 6000                    # read_file 单次回填给模型的字数上限
 _MAX_WRITE_CHARS = 100_000             # write_file 单次最多写多少字符
-_MAX_SCAN_FILES = 1000                 # search_files 最多扫描多少个文件
-_MAX_SEARCH_BYTES = 512 * 1024         # search_files 超过这么大的文件跳过
+_MAX_SCAN_FILES = 200_000              # search_files 最多扫描多少个文件（太大时还会被时间预算截停）
+_SEARCH_TIME_BUDGET = 12.0             # search_files 内部时间预算（秒），保证在工具 20s 超时前返回部分结果
+_ALLOWED_DRIVE = "D"                   # 工作区之外只开放这个盘（只读，仅绝对路径）
 _BINARY_SNIFF = 4096                   # 取前 4 KB 判断是不是二进制（含 NUL 字节）
+_SKIP_DIR_NAMES = frozenset({"$recycle.bin", "system volume information"})
 _MAX_OFFICE_BYTES = 20 * 1024 * 1024   # .docx / .xlsx 是 zip 包，原文件上限放宽到 20 MB
 _OFFICE_SUFFIXES = (".docx", ".xlsx")  # read_file 能解析的 Office 文档后缀
 # 能识别出「是什么格式」但暂时读不了的二进制：给一句「先转成 docx / txt」而不是干巴巴的「二进制」
@@ -95,6 +103,73 @@ def _resolve(root: Path, raw: str) -> Path:
             f"路径越出工作区边界，已拒绝：{text!r}。只能访问工作区内的文件。"
         ) from None
     return target
+
+
+def _resolve_readable(root: Path, raw: str) -> tuple[Path, bool]:
+    """解析「可读」路径：相对路径=工作区；绝对路径=工作区或允许的 D 盘。
+
+    返回 ``(target, is_absolute)``。相对路径仍走 ``_resolve``，所以 ``..`` / 符号链接
+    逃出工作区照旧拒绝；绝对路径先 ``resolve()`` 消掉 ``..``、符号链接和 Windows
+    目录联接点，再判断最终落点是「在工作区内」还是「在允许的盘内」—— 只看最终落点，
+    防止 D 盘里的联接点悄悄跳到别的盘。write_file 不走这里。
+    """
+    text = (raw or "").strip()
+    if not text:
+        raise _PathError('path 不能为空；工作区根目录请写 "."。')
+    if "\x00" in text:
+        raise _PathError("path 含有非法字符（NUL）。")
+    normalized = text.replace("\\", "/")
+    candidate = Path(normalized)
+    if not (candidate.is_absolute() or candidate.drive or normalized.startswith("/")):
+        return _resolve(root, text), False
+    if not candidate.is_absolute():
+        raise _PathError(
+            f"绝对路径必须写完整（如 {_ALLOWED_DRIVE}:/Downloads）：{text!r}。"
+        )
+    try:
+        target = candidate.resolve()
+    except OSError as err:
+        raise _PathError(f"无法解析路径 {text!r}：{err}") from None
+
+    inside_workspace = False
+    try:
+        target.relative_to(root.resolve())
+        inside_workspace = True
+    except ValueError:
+        pass
+    drive_ok = bool(_ALLOWED_DRIVE) and target.drive.rstrip(":").upper() == _ALLOWED_DRIVE.upper()
+    if inside_workspace or drive_ok:
+        return target, True
+    raise _PathError(
+        f"只允许工作区内的路径，或 {_ALLOWED_DRIVE} 盘内的绝对路径（如 {_ALLOWED_DRIVE}:/Downloads）："
+        f"已拒绝 {text!r}。"
+    )
+
+
+def _display_path(root: Path, target: Path, *, force_absolute: bool = False) -> str:
+    """展示路径：工作区内给相对路径，工作区外（D 盘）给 D:/... 这种绝对路径。"""
+    if force_absolute:
+        return target.as_posix()
+    try:
+        rel = target.relative_to(root.resolve()).as_posix()
+    except ValueError:
+        return target.as_posix()
+    return rel if rel and rel != "." else "."
+
+
+def _is_reparse_dir(entry: os.DirEntry[str]) -> bool:
+    """Windows 目录联接点（junction）等 reparse point 不能当普通目录跟进去。
+
+    Python 3.10 里 ``entry.is_dir(follow_symlinks=False)`` 对 junction 仍返回 True，
+    ``is_symlink()`` 也返回 False；必须再看文件属性里的 REPARSE_POINT 位，否则
+    D 盘里的 junction 可能把搜索带到 C 盘。
+    """
+    try:
+        st = entry.stat(follow_symlinks=False)
+    except OSError:
+        return True
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(getattr(st, "st_file_attributes", 0) & reparse_flag)
 
 
 def _label(root: Path, target: Path) -> str:
@@ -200,16 +275,16 @@ class ListDirArgs(BaseModel):
     path: str = Field(
         default=".",
         max_length=260,
-        description='相对工作区根的目录路径，默认 "."（工作区根目录）。例：notes、notes/2026。',
+        description='相对工作区根的目录路径（默认 "."），或 D 盘绝对路径（如 D:/、D:/Downloads）。',
     )
 
 
 class ListDirTool(_WorkspaceTool):
     name = "list_dir"
     description = (
-        "列出工作区中某个目录下的子目录和文件（带文件大小）。"
+        "列出工作区或 D 盘某个目录下的子目录和文件（带文件大小）。"
         "当用户问“文件夹里有什么 / 列一下文件 / 有哪些笔记”或不确定文件路径时使用。"
-        '限制：只能看工作区（沙箱目录）内的目录，path 必须是相对路径（如 notes 或 "."）；'
+        '限制：默认看工作区，也可传 D 盘绝对路径（如 D:/）；不能访问其他盘；'
         f"一次最多列出 {_ENTRY_LIMIT} 项，超出会提示还有多少项没列出。"
     )
     args_schema = ListDirArgs
@@ -217,7 +292,7 @@ class ListDirTool(_WorkspaceTool):
     def run(self, path: str = ".") -> ToolResult:
         root = self.root
         try:
-            target = _resolve(root, path or ".")
+            target, absolute_input = _resolve_readable(root, path or ".")
         except _PathError as err:
             return ToolResult(False, error=str(err))
         if not target.exists():
@@ -234,7 +309,7 @@ class ListDirTool(_WorkspaceTool):
         except OSError as err:
             return ToolResult(False, error=f"读取目录 {path!r} 失败：{err}")
 
-        label = _label(root, target)
+        label = _display_path(root, target, force_absolute=absolute_input)
         if not children:
             return ToolResult(True, output=f"目录 {label} 是空的（没有子目录也没有文件）。")
 
@@ -272,7 +347,7 @@ class ReadFileArgs(BaseModel):
     path: str = Field(
         min_length=1,
         max_length=260,
-        description="相对工作区根的文件路径，如 notes/todo.md。",
+        description="相对工作区根的文件路径（如 notes/todo.md），或 D 盘绝对路径（如 D:/Downloads/a.txt）。",
     )
     start_line: int = Field(
         default=1,
@@ -290,11 +365,11 @@ class ReadFileArgs(BaseModel):
 class ReadFileTool(_WorkspaceTool):
     name = "read_file"
     description = (
-        "读取工作区中一个文件的指定行范围，每行带行号返回。"
+        "读取一个文件的指定行范围，每行带行号返回（工作区用相对路径，D 盘可用绝对路径）。"
         "支持纯文本（.txt / .md / .py / .json 等，UTF-8 或 GBK）和 Office 文档："
         ".docx 按正文顺序读段落与表格行，.xlsx 按工作表逐行读单元格。"
         "当需要查看某个文件的具体内容（笔记、配置、代码、清单，或用户放进工作区的 Word / Excel 文档）时使用。"
-        "限制：只能读工作区内的文件；文本最大 2 MB，.docx / .xlsx 最大 20 MB；"
+        "限制：相对路径只读工作区；绝对路径只接受工作区或 D 盘内（只读）；文本最大 2 MB，.docx / .xlsx 最大 20 MB；"
         "默认最多返回 120 行，文件更长时会提示用 start_line 接着读；"
         "图片 / PDF / PPT 等暂不支持，可先转成 .docx / .txt。"
     )
@@ -303,7 +378,7 @@ class ReadFileTool(_WorkspaceTool):
     def run(self, path: str, start_line: int = 1, max_lines: int = 120) -> ToolResult:
         root = self.root
         try:
-            target = _resolve(root, path)
+            target, _ = _resolve_readable(root, path)
         except _PathError as err:
             return ToolResult(False, error=str(err))
         if not target.exists():
@@ -313,7 +388,7 @@ class ReadFileTool(_WorkspaceTool):
             )
         if target.is_dir():
             return ToolResult(
-                False, error=f"{path!r} 是目录不是文件；查看目录请用 list_dir。"
+                False, error=f"{path!r} 是目录不是文件；工作区里的目录可用 list_dir 查看。"
             )
         try:
             size = target.stat().st_size
@@ -326,7 +401,7 @@ class ReadFileTool(_WorkspaceTool):
                 False,
                 error=(
                     f"文件过大（{size:,} 字节，上限 {size_limit // 1048576} MB），"
-                    "read_file 不读这么大的文件；可先用 search_files 定位需要的片段。"
+                    "read_file 不读这么大的文件；可先用 search_files 按文件名定位，或换一个更小的文件。"
                 ),
             )
         try:
@@ -382,7 +457,7 @@ class ReadFileTool(_WorkspaceTool):
                 )
             lines = text.splitlines()
         total = len(lines)
-        label = _label(root, target)
+        label = _display_path(root, target)
         if total == 0:
             return ToolResult(True, output=f"{label}（空文件，0 行）。")
         if start_line > total:
@@ -501,44 +576,48 @@ class SearchFilesArgs(BaseModel):
     keyword: str = Field(
         min_length=1,
         max_length=50,
-        description="要搜索的关键词（不区分大小写），如 周报、预算。不支持正则。",
+        description="要匹配的文件名关键词（不区分大小写，只匹配文件名、不搜正文），如 周报、预算。不支持正则。",
     )
     path: str = Field(
         default=".",
         max_length=260,
-        description='从哪个目录开始搜（相对工作区根），默认 "." 即整个工作区。',
+        description='从哪个目录开始搜：工作区相对路径（默认 "."），或 D 盘绝对路径（如 D:/、D:/Downloads）。',
     )
     max_results: int = Field(
         default=20,
         ge=1,
         le=50,
-        description="最多返回多少条命中，默认 20，上限 50。",
+        description="最多返回多少条命中路径，默认 20，上限 50。",
     )
 
 
 class SearchFilesTool(_WorkspaceTool):
     name = "search_files"
     description = (
-        "在工作区内按关键词搜索文件名和文本内容（不区分大小写），返回命中的路径和行号。"
-        "当用户问“哪个文件里写了 xxx / 帮我找关于 xxx 的文件”、或不知道文件放在哪时使用。"
-        "限制：只搜工作区；跳过隐藏文件/目录、符号链接和二进制文件；超过 512 KB 的文件跳过；"
-        f"最多扫描 {_MAX_SCAN_FILES} 个文件，默认最多返回 20 条命中；不支持正则表达式。"
+        "按文件名关键词搜索文件（不区分大小写），只匹配文件名、只返回路径，不读取文件内容。"
+        "当用户问“哪个文件名里有 xxx / 帮我找名为 xxx 的文件”、或不知道文件放在哪时使用。"
+        "限制：默认只搜工作区；也可传 D 盘绝对路径（如 D:/）搜 D 盘；"
+        "跳过隐藏项、符号链接与 Windows 目录联接点；"
+        f"最多扫描 {_MAX_SCAN_FILES} 个文件、内部时间预算 {_SEARCH_TIME_BUDGET:g} 秒，"
+        "默认最多返回 20 条路径；不支持正则表达式。"
     )
     args_schema = SearchFilesArgs
     timeout = 20.0
 
     def run(self, keyword: str, path: str = ".", max_results: int = 20) -> ToolResult:
         root = self.root
-        base = root.resolve()
         needle = keyword.strip().lower()
         if not needle:
             return ToolResult(False, error="keyword 不能为空，请给出要搜的关键词。")
         try:
-            start = _resolve(root, path or ".")
+            start, absolute_input = _resolve_readable(root, path or ".")
         except _PathError as err:
             return ToolResult(False, error=str(err))
         if not start.exists():
-            return ToolResult(False, error=f"目录不存在：{path!r}。可先用 list_dir 确认路径。")
+            return ToolResult(
+                False,
+                error=f"目录不存在：{path!r}。工作区路径可先用 list_dir 确认。",
+            )
         if not start.is_dir():
             return ToolResult(
                 False, error=f"{path!r} 是文件不是目录；请传要搜索的目录（默认 \".\"）。"
@@ -546,72 +625,86 @@ class SearchFilesTool(_WorkspaceTool):
 
         hits: list[str] = []
         scanned = 0
-        capped = False   # 是不是因为撞上 max_results 才停的
-        hit_files: set[str] = set()
+        hit_limit = False
+        scan_limit = False
+        time_limit = False
+        deadline = time.monotonic() + _SEARCH_TIME_BUDGET
+        queue: deque[Path] = deque([start])  # 广度优先：先扫完浅层目录，避免一头扎进某个大目录
 
-        for dirpath, dirnames, filenames in os.walk(start):
-            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
-            for name in sorted(filenames):
-                if name.startswith("."):
-                    continue
-                if scanned >= _MAX_SCAN_FILES:
+        while queue and not hit_limit and not scan_limit and not time_limit:
+            if time.monotonic() >= deadline:
+                time_limit = True
+                break
+            current = queue.popleft()
+            try:
+                with os.scandir(current) as iterator:
+                    entries = sorted(iterator, key=lambda entry: entry.name.lower())
+            except OSError:
+                continue  # 无权限 / 目录半路消失：跳过，不中断整次搜索
+
+            child_dirs: list[Path] = []
+            for entry in entries:
+                if time.monotonic() >= deadline:
+                    time_limit = True
                     break
-                file_path = Path(dirpath) / name
-                if file_path.is_symlink():  # 符号链接可能指向工作区外：一律不跟
+                name = entry.name
+                if name.startswith(".") or name.lower() in _SKIP_DIR_NAMES:
                     continue
-                rel = file_path.relative_to(base).as_posix()
-                scanned += 1
-
-                if needle in name.lower():
-                    hits.append(f"[文件名] {rel}")
-                    hit_files.add(rel)
-                    if len(hits) >= max_results:
-                        capped = True
-                        break
                 try:
-                    if file_path.stat().st_size > _MAX_SEARCH_BYTES:
+                    if entry.is_symlink():
                         continue
-                    data = file_path.read_bytes()
+                    if entry.is_dir(follow_symlinks=False):
+                        if not _is_reparse_dir(entry):  # junction 等 reparse point 不跟
+                            child_dirs.append(Path(entry.path))
+                        continue
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
                 except OSError:
                     continue
-                if b"\x00" in data[:_BINARY_SNIFF]:
-                    continue
-                try:
-                    text = _decode_text(data)
-                except UnicodeDecodeError:
-                    continue
-                for line_no, line in enumerate(text.splitlines(), 1):
-                    if needle in line.lower():
-                        snippet = line.strip()
-                        if len(snippet) > 160:
-                            snippet = snippet[:160] + "…"
-                        hits.append(f"[内容] {rel}:{line_no}: {snippet}")
-                        hit_files.add(rel)
-                        if len(hits) >= max_results:
-                            capped = True
-                            break
-                if capped:
-                    break
-            if capped or scanned >= _MAX_SCAN_FILES:
-                break
 
-        where = _label(root, start)
+                if scanned >= _MAX_SCAN_FILES:
+                    scan_limit = True
+                    break
+                scanned += 1
+                if needle in name.lower():
+                    file_path = Path(entry.path)
+                    hits.append(file_path.as_posix() if absolute_input else _label(root, file_path))
+                    if len(hits) >= max_results:
+                        hit_limit = True
+                        break
+
+            queue.extend(child_dirs)
+
+        where = _display_path(root, start, force_absolute=absolute_input)
         header = (
-            f"在 {where} 下搜索 {keyword.strip()!r}（不区分大小写）："
-            f"扫描 {scanned} 个文件，命中 {len(hits)} 条（涉及 {len(hit_files)} 个文件）。"
+            f"在 {where} 下按文件名搜索 {keyword.strip()!r}（不区分大小写）："
+            f"扫描 {scanned} 个文件，命中 {len(hits)} 个。"
         )
+        notices: list[str] = []
+        if scan_limit:
+            notices.append(
+                f"已达到扫描上限 {_MAX_SCAN_FILES} 个文件，后面的没扫到；可用 path 缩小范围。"
+            )
+        if time_limit:
+            notices.append(
+                f"已达到时间预算 {_SEARCH_TIME_BUDGET:g} 秒，扫描未完成；请把 path 缩小到具体目录。"
+            )
         if not hits:
-            note = ""
-            if scanned >= _MAX_SCAN_FILES:
-                note = f"\n注意：已达到扫描上限 {_MAX_SCAN_FILES} 个文件，后面的没扫到；可用 path 缩小范围。"
+            note = "".join("\n注意：" + item for item in notices)
             return ToolResult(
                 True,
-                output=header + "\n没有找到匹配的文件名或文本内容。可换更短的关键词，或用 list_dir 确认目录。"
+                output=header
+                + "\n没有找到匹配的文件名。可换更短的关键词，或缩小/确认搜索目录。"
                 + note,
             )
-        tail = ""
-        if capped:
-            tail = f"\n… 已达返回上限 {max_results} 条，可能还有更多命中；可缩小 path 或换更具体的关键词。"
+        tail_parts: list[str] = []
+        if hit_limit:
+            tail_parts.append(
+                f"… 已达返回上限 {max_results} 条，可能还有更多命中；可缩小 path 或换更具体的关键词。"
+            )
+        for item in notices:
+            tail_parts.append("… " + item)
+        tail = "".join("\n" + item for item in tail_parts)
         return ToolResult(True, output=header + "\n" + "\n".join(hits) + tail)
 
 

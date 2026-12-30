@@ -20,7 +20,7 @@ import threading
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-if str(ROOT) not in sys.path:  # 保证从任意工作目录运行都能 import 到本地包
+if str(ROOT) not in sys.path:  
     sys.path.insert(0, str(ROOT))
 
 import app_config  # noqa: E402
@@ -34,10 +34,6 @@ def _notify(message: str, level: str = "info") -> None:
     tts_service.notify(message)
 
 
-# ------------------------------------------------------------ 开机问候 → 立绘
-# 看门线程比窗口更早起步，播问候时窗口可能还没建好：回调先留空，main() 建好窗口再填。
-# 填进去的是 ChatWindow 的 pyqtSignal.emit —— 信号跨线程安全，会自动排队回主线程槽，
-# 所以播报线程（tts-greeting）只管 emit，绝不直接碰 Qt 控件。
 _greeting_hooks: dict[str, object] = {"on_play": None, "on_audio_finish": None}
 
 # 「窗口 + 事件循环就绪」事件：看门线程播问候前等它（最多 UI_READY_WAIT_S 秒）。

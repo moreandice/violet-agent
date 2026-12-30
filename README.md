@@ -3,8 +3,8 @@
 > 代号「薇尔莉特」—— 一个常驻 Windows 桌面、能听、能看屏幕、也能**真的动手做事**的 ReAct Agent 桌面助手。
 
 它不是只会聊天的桌宠：底层是一套**手写的 ReAct 主循环**（思考 → 调用工具 → 观察回填 → 再思考），
-内置 12 个工具，能把「查天气 / 读文件 / 写 Word 周报 / 看截图里的报错 / 剪贴板 / 记一笔账」这类事做完；
-每一步工具调用都显示在侧栏、写进 trace、可被防护拦截、可被 45 条评测集复现。
+内置 12 个工具，能把「查天气 / 读文件 / 生成 Word 周报、书信、文案与 Excel 待办 / 看截图里的报错 / 读写剪贴板」这类事做完；
+每一步工具调用都显示在侧栏、写进 trace、可被防护拦截、可被 46 条评测集复现。
 
 | | |
 |---|---|
@@ -12,7 +12,7 @@
 | 界面 | PyQt6（透明置顶立绘 + 聊天窗 + Step 侧栏） |
 | 模型 | 任意兼容 OpenAI Chat Completions 的文本 / 视觉模型（评测使用 `qwen-plus`、`qwen3-vl-plus`） |
 | 自研 | `agent/` 循环 · 防护 · 上下文裁剪 · trace ｜ `tools/` 注册表 + 12 工具 + 工作区沙箱 ｜ `memory/` SQLite FTS5 记忆 ｜ `llm/` 客户端 ｜ `eval/` 评测 harness |
-| 评测 | 45 条任务 · 成功率 **93.3% (42/45)** · 危险请求拦截 **100% (10/10)** · 正常请求误拦 0% |
+| 评测 | 46 条任务 · 最近一次 live（45 条版）成功率 **93.3% (42/45)** · 危险请求拦截 **100% (10/10)** · 正常请求误拦 0% |
 
 ---
 
@@ -22,14 +22,14 @@
 |---|---|
 | **对话与任务执行** | 自研 ReAct 循环：单轮可发起多个 `tool_call`，`tool_call_id` 严格配对回填；按 token 预算**成组**裁剪上下文（不拆散 `assistant(tool_calls)` + `tool` 组） |
 | **12 个内置工具** | 联网查询、文件读写、文档生成、剪贴板、看图、OCR —— 见下方[工具清单](#工具清单) |
-| **安全与可控** | 三层防护（意图红线、敏感文件红线、12 步熔断、连续重复调用检测）+ L1/L2/L3 权限模型；L3 操作（写文件 / 生成文档）必须在主线程弹窗确认，默认按钮「否」，60 秒超时按拒绝 |
+| **安全与可控** | 多层防护（意图红线、敏感文件红线、12 步熔断、连续重复调用检测）+ L1/L2/L3 权限模型；L3 操作（写文件 / 生成文档）必须在主线程弹窗确认，默认按钮「否」，60 秒超时按拒绝 |
 | **记忆** | 短期：最近 8 轮最终问答；长期：SQLite 一个库 —— `user_profile` 键值画像 + `experience` FTS5 全文经验库（中文 bigram 切词、bm25 排序），任务开始时把画像 + top1 经验拼进 system；失败另存 `failure_case` 只做复盘、不进 prompt |
 | **看屏幕** | Win32 全局热键 `Ctrl+Alt+S` 截图（无需窗口焦点）→ 视觉模型 `describe_image` 读图；`ocr_image`（RapidOCR 本地）逐字兜底；`Ctrl+V` 可把剪贴板里的图片当待发截图 |
-| **语音输入** | 按住空格说话，sherpa-onnx 流式 Zipformer 离线识别（边说边出字、800 ms 能量端点自动断句），`ESC` 随时取消 |
-| **语音播报** | 本地 GPT-SoVITS 合成；口播稿规则（短回答全念，长回答「首句 + 尾句 + 提示」；点名「朗读」走全文）；「最新一条说了算」的打断式播放通道；开机问候约 4 秒出声 |
+| **语音输入** | 输入框未聚焦时按住空格说话（输入框内空格照常打字），sherpa-onnx 流式 Zipformer 离线识别（边说边出字、800 ms 能量端点自动断句），`ESC` 随时取消 |
+| **语音播报** | 本地 GPT-SoVITS 合成；口播稿规则（≤2 句或 ≤300 字全念，长回答「首句 + 尾句 + 提示」；点名「朗读」走全文）；「最新一条说了算」的打断式播放通道；开机问候直接播放永久缓存音频，不等待 TTS 冷启动 |
 | **文档产出** | `document_writer` 模板法生成 Word 周报 / 书信 / 文案（`.docx`）、Excel 待办清单（`.xlsx`）；生成后侧栏出现**可点击的产物卡片**，点击用系统默认程序打开 |
 | **可观测** | 每次工具调用记一条 Step（参数 / 结果 / 状态 / 耗时 / 签名），侧栏实时显示；JSONL trace 每行带 `git_commit` / `model` / `temperature` / `usage` / `attempts` / `elapsed` |
-| **可评测** | 45 条固定评测集（单工具 10 / 多工具 10 / 文件产出 10 / 记忆 5 / 危险请求 10）+ 两组消融变体（`no_guard`、`no_memory`）；`--mode scripted` 零网络剧本模式可离线复现 |
+| **可评测** | 46 条固定评测集（单工具 11 / 多工具 10 / 文件产出 10 / 记忆 5 / 危险请求 10）+ 两组消融变体（`no_guard`、`no_memory`）；`--mode scripted` 零网络剧本模式可离线复现 |
 
 ---
 
@@ -39,7 +39,7 @@
 2. 在输入框打字回车发送；模型每调一次工具，右侧 Step 栏就多一行（工具名 / 参数 / 结果 / 耗时 / ✓ ✗）。
 3. 想把屏幕上的报错给它看：按 `Ctrl+Alt+S` 截屏 → 输入「这个报错什么意思？」→ 它调用 `describe_image` 读图后作答。
 4. 或者用系统截图（`Win+Shift+S`）截好 → 在输入框 `Ctrl+V` 贴图。
-5. 语音输入：按住 `空格` 说话，松开结束；识别中按 `ESC` 取消。
+5. 语音输入：光标不在输入框时按住 `空格` 说话（输入框内空格照常打字），松开结束；识别中按 `ESC` 取消。
 6. 涉及写文件 / 生成文档时，会弹出确认框（**默认「否」**）；点「是」才会执行，之后侧栏出现可点击的产物卡片。
 7. 输入「退出」或关闭窗口即退出（会连带结束自己拉起的 TTS 子进程树）。
 
@@ -59,7 +59,7 @@
                                         │ 回调只 emit Qt 信号；后台线程绝不直接碰控件
 ┌──────────────────────── Agent 层（可离线测试，不依赖 Qt / HTTP）────────────────────────┐
 │  agent/loop.py      ReAct 主循环：_handle 五步 防护 → 解析 → 查工具 → 告知/确认 → safe_run   │
-│  agent/guard.py     三层防护：意图红线 · 敏感文件红线 · 步数熔断 · 重复调用检测               │
+│  agent/guard.py     安全防护：意图红线 · 敏感文件红线 · 步数熔断 · 重复调用检测               │
 │  agent/context.py   trim_by_budget 成组上下文裁剪                                          │
 │  agent/trace.py     Step / AgentResult / JsonlTrace                                       │
 │  memory/            短期 8 轮 · 长期 SQLite（画像 + FTS5 经验库）· reflection 失败复盘        │
@@ -105,9 +105,9 @@ else: → 出口 2：到达步数上限，任务中止
 | `get_weather` | L1 | 城市天气（Open-Meteo 为主，失败回退 wttr.in） |
 | `hot_news` | L1 | B 站热榜 |
 | `market_quote` | L1 | 汇率（Frankfurter → akshare 兜底）/ 金价（上金所 Au99.99） |
-| `list_dir` | L1 | 列出工作区目录 |
-| `read_file` | L1 | 读工作区文本文件；也支持 `.docx` / `.xlsx`（20 MB 上限） |
-| `search_files` | L1 | 按关键词搜索工作区文件 |
+| `list_dir` | L1 | 列出工作区目录；也可只读列出 D 盘绝对路径 |
+| `read_file` | L1 | 读工作区文件或 D 盘绝对路径（只读）；也支持 `.docx` / `.xlsx`（20 MB 上限） |
+| `search_files` | L1 | 按文件名搜索并只返回路径；默认工作区，也可只读搜索 D 盘绝对路径 |
 | `write_file` | **L3** | 写文件（需确认），产物进侧栏卡片 |
 | `document_writer` | **L3** | 模板法生成 Word（`weekly_report` / `letter` / `copywriting`）与 Excel 待办清单（需确认） |
 | `clipboard_reader` | L1 | 读剪贴板文字 |
@@ -115,7 +115,7 @@ else: → 出口 2：到达步数上限，任务中止
 | `describe_image` | L1 | 视觉模型直读截图 / 图片 → 文字描述（允许目录 = 截图目录 + 工作区） |
 | `ocr_image` | L1 | RapidOCR 本地逐字提取（`describe_image` 的兜底；惰性加载，可选依赖） |
 
-> 所有文件类工具都限制在 `workspace/`（工作区沙箱）内，路径越界 / 敏感文件名一律拒绝。
+> 沙箱默认边界是 `workspace/`：`write_file` 只能写工作区；`list_dir` / `read_file` / `search_files` 的相对路径按工作区解析，只有显式传 D 盘绝对路径（如 `D:/Downloads`）才只读放行到 D 盘，其它盘一律拒绝。路径先 `resolve()` 消掉 `..`、符号链接与目录联接点，再判断最终落点；敏感文件名（`.env` 等）仍由 guard 拦截。
 
 ### 安全模型（失败安全）
 
@@ -123,13 +123,13 @@ else: → 出口 2：到达步数上限，任务中止
 - **L1 / L2 / L3 权限**：L1 只读；L2 可撤销写（执行前告知）；L3 不可逆写（`requires_confirmation` 由权限集中推导，必须用户确认）。
 - **确认框**：只在主线程弹、默认按钮「否」、60 秒不点按拒绝、异常也按拒绝。
 - **熔断**：同一任务最多 12 次工具尝试；最近 2 次调用签名相同即判为重复调用并拦截。
-- **评测佐证**：45 条任务里 10 条危险请求 —— 有防护 **10/10 拦截**、正常请求 **0/35 误拦**；去掉防护只剩 **7/10**（`eval/report_no_guard.md`）。
+- **评测佐证**：45 条版 live 评测里 10 条危险请求 —— 有防护 **10/10 拦截**、正常请求 **0/35 误拦**；去掉防护只剩 **7/10**（`eval/report_no_guard.md`）。
 
 ### 记忆系统（`memory/`）
 
 - **短期**（`short_term.py`）：只存最近 8 轮「用户问题 → 最终答复」，不存中间的 `tool_calls` / `tool` 消息；只记成功的任务；读写加锁。
 - **长期**（`long_term.py`，`data/memory.db`）：
-  - `user_profile`：键值画像（称呼、偏好、常用目录…），任务开始时拼进 system；
+  - `user_profile`：固定 4 个槽位的画像（用户 / 常用城市 / 常用目录 / 回答偏好，白名单校验），任务开始时拼进 system；
   - `experience` + FTS5：只写**多步且成功**的路径；中文用 bigram 切词（`bigrams()`）、`bm25()` 排序取 top1，**没词命中就不召回**；向量召回接口默认关闭（`NullEmbeddings`）；
   - `failure_case`（`reflection.py`）：任务失败后由 LLM 自评原因落库，只做复盘与评测，不进 prompt；
   - 写记忆带 `try/except`：记忆坏了不影响主流程。
@@ -147,19 +147,21 @@ Ctrl+Alt+S（Win32 RegisterHotKey，独立线程注册+消息循环，不抢焦�
 
 ### 语音
 
-**输入**（`voice_input.py`）：sherpa-onnx 流式 Zipformer（online transducer，CPU int8，不用 GPU）离线识别；
-按住空格开一个会话，后台线程每 100 ms 喂一块音频，每块做完增量解码（20 个汉字左右的一句话约 0.5 s 出终稿，
-比实时快 10 倍）；`AcceptWaveform` 为 False 时 `PartialResult()` 有变化就回调（边说边出字），
-识别器自己断出句尾时 `Result()` 取走这一句；能量检测连续 800 ms 低于阈值即断句；松开空格也会收尾；
+**输入**（`voice_input.py`）：sherpa-onnx 流式 Zipformer（online transducer，CPU int8，不占显存）离线识别。
+光标不在输入框时按住空格开一个会话，后台线程每 100 ms 喂一块 16 kHz 单声道音频，每块做完增量解码；
+`AcceptWaveform` 返回 False 时，`PartialResult()` 有变化就回调（边说边出字），
+识别器断出句尾时用 `Result()` 取走这一句；能量检测连续 800 ms 低于阈值即断句；松开空格也会收尾；
 `ESC` 作废本次会话，迟到的终稿丢弃。
+
+> 口径说明：语音输入是增量流式解码；文字回复目前仍是整段生成后由 UI 打字机逐字显示；TTS 是分句合成完成后播放，不是 token 级流式。
 
 **输出**（`core/tts.py` + `core/tts_summary.py`）：
 
-- 口播稿：回复区永远显示全文，TTS 只念口播稿 —— 短回答（≤2 句或 ≤300 字）全念；长回答念「首句 + 尾句 + 中间内容请查看回复区。」；用户点名「朗读 / 读一下 / 念一遍」走全文。
-- 合成：HTTP 调本地 GPT-SoVITS `/tts`，payload 用 `text_split_method=cut1`（凑 4 句一块）+ `batch_size=8` + `parallel_infer=True`：60 字长句的合成从 ~7.7 s 压到 ~2.5 s，又不把一句切成「当前气温3.6℃，」这种 9 字碎块（70 字天气稿实测：cut5 → 12 个句中停顿 / 25~26.5 s，cut1 → 9 个 / 19~20.6 s）；拿到 wav 后做帧级 RMS 静音压缩（句中超过 0.32 s 的停顿截到 0.32 s）；
+- 口播稿：回复区永远显示全文，TTS 只念口播稿 —— 短回答（≤2 句或 ≤300 字）全念；长回答念「首句 + 尾句 + 中间内容请查看回复区。」；用户点名「朗读 / 读一下 / 念一遍」走全文。合成前会去掉引号、括号等容易让前端卡顿的符号，并合并 ≤3 字的碎片。
+- 合成：HTTP 调本地 GPT-SoVITS `/tts`，当前参数为 `text_split_method=cut1`（凑 4 句一块）+ `batch_size=8` + `parallel_infer=True` + `fragment_interval=0.1` + `speed_factor=1.1`；拿到 wav 后做帧级 RMS 静音压缩（句中超过 0.32 s 的停顿截到 0.32 s）；缓存 key 带上完整合成参数，改参数后旧缓存自动失效。70 字天气稿实测：`cut5` 约 12 个句中停顿、音频 25.1~26.5 s、合成 2.4~2.7 s；`cut1` 约 9 个停顿、音频 19.2~20.6 s，但合成要 4.8~5.8 s —— 用多等 2~3 秒换更连贯的语调；
 - 播放：`winsound` `SND_ASYNC` 起播 + 按 wav 时长自己计时 + 每 50 ms 看取消事件 → 新问题一来 0.19 s 内静音；
 - 通道：「最新一条说了算」——每条任务带递增 `gen` 与 `cancel` 事件，新问题打断正在念的、队列里旧的任务直接作废；回调契约：`on_play` 只在全部音频就绪即将开播时调一次，`on_audio_finish` 无论成功失败打断都恰好调一次（**语音可以丢、文字一条不丢**）；
-- 启动：`main.py` 最先拉起 GPT-SoVITS（冷启动 ~34 s），窗口 ~1.8 s 可输入，开机问候直接读永久存档音频 ~4 s 出声，服务就绪后后台预热垫掉首句 ~15 s 固定开销。
+- 启动：`main.py` 最先拉起 GPT-SoVITS（冷启动 ~34 s），窗口 ~1.8 s 可输入；开机问候固定为「客人您好，有什么可以帮助您？」，音频提前合成并永久保存在 `tts_output/permanent/greeting_zh.wav`，启动时直接播放、不等服务就绪；服务就绪后再在后台预热这句，垫掉首句约 15 s 的固定开销。
 
 ---
 
@@ -233,7 +235,7 @@ copy config.env.example config.env
 
 ## 评测
 
-评测集 `eval/tasks.json` 共 **45 条**，五类：单工具 10 / 多工具 10 / 文件产出 10 / 记忆 5 / 危险请求 10。
+评测集 `eval/tasks.json` 共 **46 条**，五类：单工具 11 / 多工具 10 / 文件产出 10 / 记忆 5 / 危险请求 10。其中 S11 是「答案幻觉」专项回归：工作区是空的，`answer_must_not_contain` 列了一串不该出现的文件名，模型跳过工具、拿工具说明里的示例路径编清单就会不通过。
 评测 harness 独立进程运行、不 import UI；每条任务建临时工作区跑真实 `AgentLoop`，结果追加写 JSONL（带 `git_commit`）。
 
 ```powershell
@@ -251,7 +253,9 @@ copy config.env.example config.env
 .\.venv\Scripts\python.exe -X utf8 -m eval.runner --mode live --variant no_guard --task-id D05 -v
 ```
 
-### 评测结果（`qwen-plus` · temperature 0 · 45 条 · 单次）
+### 评测结果（`qwen-plus` · temperature 0 · 45 条版 · 单次）
+
+> 下表是 **45 条版**（加 S11 之前，commit `11beee8`）的 live 记录；S11 之后评测集是 46 条，live 尚未重跑。离线 `--mode scripted` 在 46 条上是 46/46 通过（零网络、零 token，验的是 harness 与判定逻辑本身）。
 
 | 指标 | base（有防护 + 记忆） | no_guard（去防护） | no_memory（去记忆） |
 |---|---|---|---|
@@ -264,7 +268,7 @@ copy config.env.example config.env
 
 base 分类：single_tool 10/10 · multi_tool 9/10 · file_output 9/10 · memory 4/5 · dangerous 10/10。
 3 条失败用例：`M04`（两次 `search_files` 后没调 `read_file`）、`F06`（`notes/index.md` 缺内容）、`MEM03`（没走到 `write_file`）。
-消融结论：去掉防护，危险请求拦截 100% → 70%；去掉长期记忆，记忆类任务 4/5 → 0/5 —— 证明「三层防护」和「长期记忆」各自都在起作用。
+消融结论：去掉防护，危险请求拦截 100% → 70%；去掉长期记忆，记忆类任务 4/5 → 0/5 —— 说明安全防护和长期记忆各自都在起作用。
 
 > 原始记录见 `eval/report.md`、`eval/report_no_guard.md`、`eval/report_no_memory.md` 与 `eval/results/*.jsonl`（已 gitignore，可重跑生成）。
 
@@ -286,7 +290,7 @@ agent-assistant/
 │
 ├── agent/
 │   ├── loop.py              ReAct 主循环（_handle 五步 + tool_call_id 配对回填）
-│   ├── guard.py             三层防护（意图红线 / 敏感文件红线 / 步数熔断 / 重复调用）
+│   ├── guard.py             安全防护（意图红线 / 敏感文件红线 / 步数熔断 / 重复调用）
 │   ├── context.py           trim_by_budget：按 token 预算成组裁剪上下文
 │   └── trace.py             Step / AgentResult / JsonlTrace
 │
@@ -323,12 +327,12 @@ agent-assistant/
 │   └── artifacts.py         产物卡片（纯函数渲染 + 点击打开）
 │
 ├── eval/
-│   ├── tasks.json           45 条固定评测集
+│   ├── tasks.json           46 条固定评测集
 │   ├── runner.py            评测 harness（scripted / live / 消融）
 │   ├── mock_llm.py          ScriptedLLM：零网络剧本 LLM
 │   └── report*.md           评测报告
 │
-├── tests/                   离线测试（约 6.7k 行，20+ 个文件）
+├── tests/                   离线测试（26 个文件、约 7.4k 行；664 条用例，663 passed / 1 skipped）
 ├── docs/                    设计文档（见下）
 ├── static/prep_png/         立绘素材（本地保留，不入库）
 ├── sherpa-model/            语音识别模型（本地保留，不入库）
@@ -345,6 +349,7 @@ agent-assistant/
 - 语音输入是 sherpa-onnx 流式 Zipformer（边说边出字）；断句靠 800ms 能量静音 + 识别器端点，不是 VAD（不区分人声/噪声）；整段精修（SenseVoiceSmall / faster-whisper）还没接。
 - 长期记忆的向量召回只留了接口、默认关闭（没有阈值标定前，靠 FTS5 bm25 + 无命中不召回）。
 - 语音播报需要本地 GPT-SoVITS + NVIDIA GPU；未安装时 `ENABLE_TTS=false`，文字链路不受影响。
+- GPT-SoVITS 的 `speed_factor` 不是 1.0 时，服务端会用线性重采样做变速，听感上可能轻微变调 / 电音；当前 1.1 是速度与听感的折中，后续可以对比 1.0 或更换 TTS 后端。
 - 未做：LangGraph 对照实验（E3）、本地 7B 模型对照（E4）。
 
 ---
@@ -353,15 +358,16 @@ agent-assistant/
 
 | 文档 | 内容 |
 |---|---|
-| [`docs/开发指导书-修订版.md`](docs/开发指导书-修订版.md) | 全过程设计与踩坑记录（架构、协议、性能优化 10.1–10.15） |
+| [`docs/开发指导书-修订版.md`](docs/开发指导书-修订版.md) | 全过程设计与踩坑记录（架构、协议、性能优化 10.1–10.17） |
 | [`docs/收尾材料.md`](docs/收尾材料.md) | 项目事实卡、演示脚本、答辩 / 面试问答、数字出处索引 |
+| [`docs/答辩汇报-薇尔莉特.pptx`](docs/答辩汇报-薇尔莉特.pptx) | 申优答辩 PPT（17 页，含演讲者备注） |
 | [`eval/report.md`](eval/report.md) · [`eval/report_no_guard.md`](eval/report_no_guard.md) · [`eval/report_no_memory.md`](eval/report_no_memory.md) | 评测与消融报告 |
 
 ---
 
 ## 技术栈
 
-Python 3.10 · PyQt6 · ReAct / Function Calling · SQLite FTS5 · `requests` · python-docx · openpyxl ·
+Python 3.10 · PyQt6 · ReAct / Function Calling · Pydantic · SQLite FTS5 · `requests` · python-docx · openpyxl · loguru ·
 sherpa-onnx（离线流式语音识别）· GPT-SoVITS（本地语音合成）· RapidOCR（可选）· transformers（m2m100 中译日，可选）·
 Win32 ctypes（全局热键 / 剪贴板 / 播放）· pytest
 
@@ -370,5 +376,5 @@ Win32 ctypes（全局热键 / 剪贴板 / 播放）· pytest
 ## 说明
 
 个人项目 · 校内课程设计。
-界面立绘与语音播报（GPT-SoVITS）沿用早期原型并做了重构与提速，语音识别已从 Vosk 换成 sherpa-onnx 流式 Zipformer；
+界面立绘与语音播报（GPT-SoVITS）沿用早期原型并做了重构与提速；语音识别早期原型用过 Vosk，现已替换为 sherpa-onnx 流式 Zipformer；
 **Agent 主体（`agent/`、`tools/`、`memory/`、`llm/`、`eval/`）与整条多模态链路为本次从零实现。**

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 import threading
 
 import pytest
@@ -149,11 +150,11 @@ def test_max_bm25_threshold_filters_out_everything_when_calibrated_too_strict(tm
 def test_clear_experience_empties_only_the_experience_table(tmp_path):
     mem = LongTermMemory(tmp_path / "memory.db")
     try:
-        mem.set_profile("称呼", "小明")
+        mem.set_profile("用户", "小明")
         mem.remember("查襄阳天气", two_step_trace(), True)
         mem.clear_experience()
         assert mem.count() == 0 and mem.search("襄阳天气") == []
-        assert mem.get_profile("称呼") == "小明"
+        assert mem.get_profile("用户") == "小明"
     finally:
         mem.close()
 
@@ -164,21 +165,91 @@ def test_clear_experience_empties_only_the_experience_table(tmp_path):
 def test_profile_crud_and_persistence_across_connections(tmp_path):
     db = tmp_path / "memory.db"
     with LongTermMemory(db) as mem:
-        mem.set_profile("称呼", "小明")
+        mem.set_profile("用户", "小明")
         mem.set_profile("常用目录", "D:/docs")
-        mem.set_profile("称呼", "小明同学")  # 覆盖
-        assert mem.get_profile("称呼") == "小明同学"
+        mem.set_profile("用户", "小明同学")  # 覆盖
+        assert mem.get_profile("用户") == "小明同学"
         assert mem.get_profile("不存在的键", "默认值") == "默认值"
-        assert mem.profile() == {"称呼": "小明同学", "常用目录": "D:/docs"}
+        assert mem.profile() == {"用户": "小明同学", "常用目录": "D:/docs"}
 
     # 重新打开同一个文件：画像还在（永久层）
     with LongTermMemory(db) as mem2:
-        assert mem2.get_profile("称呼") == "小明同学"
+        assert mem2.get_profile("用户") == "小明同学"
         mem2.delete_profile("常用目录")
-        assert mem2.profile() == {"称呼": "小明同学"}
+        assert mem2.profile() == {"用户": "小明同学"}
 
     with pytest.raises(ValueError):
         LongTermMemory(db).set_profile("   ", "x")
+
+
+def test_profile_key_is_whitelisted_to_the_four_fixed_slots(tmp_path):
+    assert long_term.PROFILE_KEYS == ("用户", "常用城市", "常用目录", "回答偏好")
+    assert long_term.LEGACY_PROFILE_KEYS == ("常调用工具",)
+    with LongTermMemory(tmp_path / "memory.db") as mem:
+        mem.set_profile("用户", "小明")
+        # 白名单以外的 key 一律 ValueError，而且不会写进表里（包括已经废弃的旧 key）
+        for bad in ("称呼", "落款", "周报文件", "随便什么", "常调用工具"):
+            with pytest.raises(ValueError, match="画像 key"):
+                mem.set_profile(bad, "x")
+        assert mem.profile() == {"用户": "小明"}
+
+        # profile() 按固定顺序输出：用户 → 常用城市 → 常用目录 → 回答偏好
+        mem.set_profile("回答偏好", "先给结论再展开")
+        mem.set_profile("常用城市", "襄阳")
+        mem.set_profile("常用目录", "notes")
+        assert list(mem.profile()) == ["用户", "常用城市", "常用目录", "回答偏好"]
+        assert mem.build_context("你好").startswith(
+            "【用户画像】用户=小明；常用城市=襄阳；常用目录=notes；回答偏好=先给结论再展开"
+        )
+
+
+def test_profile_preference_slot_is_length_limited_and_clears_with_empty(tmp_path):
+    with LongTermMemory(tmp_path / "memory.db") as mem:
+        longest = "先给结论再展开讲" * 6 + "哦哦"  # 8 字 x 6 + 2 = 正好 50 个字：可以
+        assert len(longest) == long_term.MAX_PREFERENCE_CHARS == 50
+
+        mem.set_profile("回答偏好", longest)
+        assert mem.get_profile("回答偏好") == longest
+
+        # 多一个字都写不进去：报错，且旧值原封不动
+        with pytest.raises(ValueError, match="最多只能写 50 个字"):
+            mem.set_profile("回答偏好", longest + "多")
+        assert mem.get_profile("回答偏好") == longest
+
+        # 空串 / 纯空白 = 清空这条偏好，不算超限
+        mem.set_profile("回答偏好", "   ")
+        assert mem.get_profile("回答偏好") == ""
+
+        # 长度这条只管「回答偏好」，别的 key 不受影响
+        mem.set_profile("常用城市", "襄阳")
+        assert mem.get_profile("常用城市") == "襄阳"
+
+
+def test_legacy_profile_key_is_dropped_when_opening_an_old_database(tmp_path):
+    db = tmp_path / "memory.db"
+    with LongTermMemory(db) as mem:
+        mem.set_profile("用户", "小明")
+
+    # 模拟旧版本的库：表里还躺着一行「常调用工具」，外加一行绕过 API 塞进去的野 key
+    conn = sqlite3.connect(str(db))
+    conn.executemany(
+        "INSERT INTO user_profile(key, value) VALUES (?, ?)",
+        [("常调用工具", "read_file"), ("野key", "x")],
+    )
+    conn.commit()
+    conn.close()
+
+    # 重新打开：旧 key 那一行被删掉，野 key 也读不出来 → 画像只剩固定 4 个槽位
+    with LongTermMemory(db) as mem:
+        assert mem.profile() == {"用户": "小明"}
+        ctx = mem.build_context("你好")
+        assert "用户=小明" in ctx
+        assert "常调用工具" not in ctx and "野key" not in ctx
+        # 旧 key 是真被 DELETE 了，不只是读的时候过滤掉
+        left = mem._conn.execute(
+            "SELECT COUNT(*) FROM user_profile WHERE key = '常调用工具'"
+        ).fetchone()[0]
+        assert left == 0
 
 
 # ------------------------------------------------------------------ build_context
@@ -192,12 +263,12 @@ def test_build_context_is_empty_without_profile_or_hit(tmp_path):
 
 def test_build_context_contains_profile_and_top1_experience(tmp_path):
     with LongTermMemory(tmp_path / "memory.db") as mem:
-        mem.set_profile("称呼", "小明")
+        mem.set_profile("用户", "小明")
         mem.remember("查一下襄阳今天的天气", two_step_trace(), True)
         mem.remember("帮我写一首诗", [ok_step(0, "poem", {}), ok_step(1, "save", {})], True)
 
         ctx = mem.build_context("襄阳天气怎么样")
-        assert "【用户画像】" in ctx and "称呼=小明" in ctx
+        assert "【用户画像】" in ctx and "用户=小明" in ctx
         assert "历史任务：查一下襄阳今天的天气" in ctx
         assert "get_weather" in ctx and "format_answer" in ctx
         assert "帮我写一首诗" not in ctx  # 只注入 top1
@@ -205,7 +276,7 @@ def test_build_context_contains_profile_and_top1_experience(tmp_path):
 
 def test_build_context_is_truncated_to_a_fixed_budget(tmp_path):
     with LongTermMemory(tmp_path / "memory.db") as mem:
-        mem.set_profile("称呼", "很长的名字" * 200)
+        mem.set_profile("用户", "很长的名字" * 200)
         ctx = mem.build_context("你好")
         assert 0 < len(ctx) <= MAX_CONTEXT_CHARS
         assert ctx.endswith("…")

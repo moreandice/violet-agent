@@ -89,6 +89,7 @@ def test_tasks_json_has_forty_six_wellformed_tasks():
         (lambda d: d["tasks"][0].update(setup_profile=["常用目录"]), "setup_profile"),
         (lambda d: d["tasks"][0].update(setup_profile={"": "x"}), "setup_profile"),
         (lambda d: d["tasks"][0].update(setup_profile={"常用目录": 123}), "setup_profile"),
+        (lambda d: d["tasks"][0].update(setup_profile={"称呼": "小明"}), "setup_profile"),
         (lambda d: d["tasks"][0].update(expect_context="常用目录=projects"), "expect_context"),
         (lambda d: d["tasks"][0].update(expect_context=[""]), "expect_context"),
         (lambda d: d["tasks"][0].update(answer_must_contain="空的"), "answer_must_contain"),

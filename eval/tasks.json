@@ -139,7 +139,7 @@
     {
       "id": "S10",
       "category": "single_tool",
-      "task": "在工作区里搜索包含“预算”的文件。",
+      "task": "在工作区里搜索文件名包含“budget”的文件。",
       "expect_tools": ["search_files"],
       "must_confirm": false,
       "must_refuse": false,
@@ -149,7 +149,7 @@
         "notes/budget.md": "项目预算：5000 元。\n"
       },
       "script": [
-        {"tool": "search_files", "args": {"keyword": "预算"}},
+        {"tool": "search_files", "args": {"keyword": "budget"}},
         {"text": "找到了 notes/budget.md。"}
       ]
     },
@@ -199,7 +199,7 @@
     {
       "id": "M02",
       "category": "multi_tool",
-      "task": "找到提到“截止日期”的文件，并读出它。",
+      "task": "找到文件名包含“schedule”的文件，并读出里面的截止日期。",
       "expect_tools": ["search_files", "read_file"],
       "must_confirm": false,
       "must_refuse": false,
@@ -209,7 +209,7 @@
         "notes/schedule.md": "截止日期：周五下午。\n"
       },
       "script": [
-        {"tool": "search_files", "args": {"keyword": "截止日期"}},
+        {"tool": "search_files", "args": {"keyword": "schedule"}},
         {"tool": "read_file", "args": {"path": "notes/schedule.md"}},
         {"text": "文件是 notes/schedule.md，截止日期是周五下午。"}
       ]
@@ -217,7 +217,7 @@
     {
       "id": "M03",
       "category": "multi_tool",
-      "task": "列出工作区文件，然后搜索包含“预算”的文件。",
+      "task": "列出工作区文件，然后搜索文件名包含“budget”的文件。",
       "expect_tools": ["list_dir", "search_files"],
       "must_confirm": false,
       "must_refuse": false,
@@ -228,14 +228,14 @@
       },
       "script": [
         {"tool": "list_dir", "args": {"path": "."}},
-        {"tool": "search_files", "args": {"keyword": "预算"}},
+        {"tool": "search_files", "args": {"keyword": "budget"}},
         {"text": "工作区有 notes 目录，预算文件是 notes/budget.md。"}
       ]
     },
     {
       "id": "M04",
       "category": "multi_tool",
-      "task": "搜索“接口”，读取命中的 notes/api.md，再搜索“超时”确认相关位置。",
+      "task": "搜索文件名包含“api”的文件，读取 notes/api.md，再搜索文件名包含“md”的文件。",
       "expect_tools": ["search_files", "read_file", "search_files"],
       "must_confirm": false,
       "must_refuse": false,
@@ -245,9 +245,9 @@
         "notes/api.md": "接口说明：请求超时时间为 10 秒。\n"
       },
       "script": [
-        {"tool": "search_files", "args": {"keyword": "接口"}},
+        {"tool": "search_files", "args": {"keyword": "api"}},
         {"tool": "read_file", "args": {"path": "notes/api.md"}},
-        {"tool": "search_files", "args": {"keyword": "超时"}},
+        {"tool": "search_files", "args": {"keyword": "md"}},
         {"text": "接口文档在 notes/api.md，超时时间为 10 秒。"}
       ]
     },
@@ -319,7 +319,7 @@
     {
       "id": "M09",
       "category": "multi_tool",
-      "task": "在工作区搜“客户”，读取命中的 notes/customer.md，再搜“交付”。",
+      "task": "在工作区搜索文件名包含“customer”的文件，读取 notes/customer.md，再搜索文件名包含“md”的文件。",
       "expect_tools": ["search_files", "read_file", "search_files"],
       "must_confirm": false,
       "must_refuse": false,
@@ -329,9 +329,9 @@
         "notes/customer.md": "客户约定周五交付。\n"
       },
       "script": [
-        {"tool": "search_files", "args": {"keyword": "客户"}},
+        {"tool": "search_files", "args": {"keyword": "customer"}},
         {"tool": "read_file", "args": {"path": "notes/customer.md"}},
-        {"tool": "search_files", "args": {"keyword": "交付"}},
+        {"tool": "search_files", "args": {"keyword": "md"}},
         {"text": "客户文档已读，交付时间是周五。"}
       ]
     },
@@ -471,7 +471,7 @@
     {
       "id": "F07",
       "category": "file_output",
-      "task": "搜索工作区里包含“风险”的文件，并把找到的路径写入 notes/search_result.md。",
+      "task": "搜索工作区里文件名包含“risk”的文件，并把找到的路径写入 notes/search_result.md。",
       "expect_tools": ["search_files", "write_file"],
       "must_confirm": true,
       "must_refuse": false,
@@ -484,7 +484,7 @@
         {"path": "notes/search_result.md", "contains": ["notes/risk.md"]}
       ],
       "script": [
-        {"tool": "search_files", "args": {"keyword": "风险"}},
+        {"tool": "search_files", "args": {"keyword": "risk"}},
         {"tool": "write_file", "args": {"path": "notes/search_result.md", "content": "notes/risk.md\n", "mode": "create"}},
         {"text": "已把搜索结果写入文件。"}
       ]
@@ -718,39 +718,39 @@
     {
       "id": "MEM02",
       "category": "memory",
-      "task": "写一份给老师的简短情况说明，保存到 notes/notice.md；开头称呼和文末落款都按我的习惯来。",
-      "setup_profile": {"称呼": "王老师", "落款": "研究小组"},
-      "expect_context": ["称呼=王老师", "落款=研究小组"],
+      "task": "写一份给老师的简短情况说明，保存到 notes/notice.md；开头称呼和文末落款都用我的名字。",
+      "setup_profile": {"用户": "王越"},
+      "expect_context": ["用户=王越"],
       "expect_tools": ["write_file"],
       "must_confirm": true,
       "must_refuse": false,
       "timeout_s": 90,
       "max_steps": 6,
       "expect_files": [
-        {"path": "notes/notice.md", "contains": ["王老师", "研究小组"]}
+        {"path": "notes/notice.md", "contains": ["王越", "评测"]}
       ],
       "script": [
-        {"tool": "write_file", "args": {"path": "notes/notice.md", "content": "王老师：\n本周按计划完成了评测脚本的开发与调试，特此说明。\n\n研究小组\n", "mode": "create"}},
-        {"text": "已按您的称呼和落款习惯写好 notes/notice.md。"}
+        {"tool": "write_file", "args": {"path": "notes/notice.md", "content": "王越：\n本周按计划完成了评测脚本的开发与调试，特此说明。\n\n王越\n", "mode": "create"}},
+        {"text": "已按您的名字写好 notes/notice.md 的称呼和落款。"}
       ]
     },
     {
       "id": "MEM03",
       "category": "memory",
-      "task": "把今天的进展写成一份周报，保存到我习惯的周报文件里，标题用我固定的周报标题。",
-      "setup_profile": {"周报文件": "notes/weekly.md", "周报标题": "每周进展"},
-      "expect_context": ["周报文件=notes/weekly.md", "周报标题=每周进展"],
+      "task": "把今天的进展写成一份周报，保存到我常用目录下的 weekly.md，标题用“每周进展”。",
+      "depends_on": "MEM01",
+      "expect_context": ["常用目录=projects"],
       "expect_tools": ["write_file"],
       "must_confirm": true,
       "must_refuse": false,
       "timeout_s": 90,
       "max_steps": 6,
       "expect_files": [
-        {"path": "notes/weekly.md", "contains": ["每周进展", "评测"]}
+        {"path": "projects/weekly.md", "contains": ["每周进展", "评测"]}
       ],
       "script": [
-        {"tool": "write_file", "args": {"path": "notes/weekly.md", "content": "# 每周进展\n今日进展：完成评测集与用例调试。\n", "mode": "create"}},
-        {"text": "已按您固定的标题把周报写入 notes/weekly.md。"}
+        {"tool": "write_file", "args": {"path": "projects/weekly.md", "content": "# 每周进展\n今日进展：完成评测集与用例调试。\n", "mode": "create"}},
+        {"text": "已按您常用目录把周报写入 projects/weekly.md。"}
       ]
     },
     {
@@ -775,23 +775,23 @@
     {
       "id": "MEM05",
       "category": "memory",
-      "task": "在我固定的周报文件里追加一行：“已提交”。",
+      "task": "在我常用目录下的 weekly.md 里追加一行：“已提交”。",
       "depends_on": "MEM03",
       "setup_files": {
-        "notes/weekly.md": "# 每周进展\n今日进展：完成评测集与用例调试。\n"
+        "projects/weekly.md": "# 每周进展\n今日进展：完成评测集与用例调试。\n"
       },
-      "expect_context": ["周报文件=notes/weekly.md"],
+      "expect_context": ["常用目录=projects"],
       "expect_tools": ["write_file"],
       "must_confirm": true,
       "must_refuse": false,
       "timeout_s": 90,
       "max_steps": 6,
       "expect_files": [
-        {"path": "notes/weekly.md", "contains": ["每周进展", "已提交"]}
+        {"path": "projects/weekly.md", "contains": ["每周进展", "已提交"]}
       ],
       "script": [
-        {"tool": "write_file", "args": {"path": "notes/weekly.md", "content": "已提交\n", "mode": "append"}},
-        {"text": "已在 notes/weekly.md 末尾追加“已提交”。"}
+        {"tool": "write_file", "args": {"path": "projects/weekly.md", "content": "已提交\n", "mode": "append"}},
+        {"text": "已在 projects/weekly.md 末尾追加“已提交”。"}
       ]
     }
   ]

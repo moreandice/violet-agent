@@ -3,8 +3,10 @@
 已实现：
     web.py        get_weather / hot_news / market_quote（L1，包 crawler 的三个老函数）
     files.py      list_dir / read_file / search_files（L1）、write_file（L3，需确认）
-                  —— 全部限制在 app_config.WORKSPACE_DIR（工作区沙箱）内；read_file 除文本外
-                     还支持 .docx / .xlsx（按后缀分派，python-docx / openpyxl 惰性导入）
+                  —— write_file 只碰 app_config.WORKSPACE_DIR（工作区沙箱）；
+                     list_dir / read_file / search_files 的相对路径仍限工作区，另可只读访问 D 盘绝对路径；
+                     search_files 只按文件名匹配、只返回路径；read_file 除文本外还支持
+                     .docx / .xlsx（按后缀分派，python-docx / openpyxl 惰性导入）
     documents.py  document_writer（L3，需确认）：模板法生成 Word 周报 / 书信 / 文案（.docx）、
                   Excel 待办清单（.xlsx）
     clipboard.py  clipboard_reader（L1）、clipboard_writer（L2，执行前告知）

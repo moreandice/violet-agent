@@ -2,7 +2,10 @@
 
 两张表同库（默认 ``data/memory.db``）：
 
-- ``user_profile(key TEXT PRIMARY KEY, value TEXT)``：称呼、常用目录、格式偏好等键值对，永久保存。
+- ``user_profile(key TEXT PRIMARY KEY, value TEXT)``：**固定 4 个 key** 的用户画像——
+  ``用户`` / ``常用城市`` / ``常用目录`` / ``回答偏好``；``set_profile`` 有白名单，写别的
+  key 直接 ``ValueError``（``PROFILE_KEYS``）。第 4 个槽位以前叫「常调用工具」，现在已废弃：
+  打开旧库时会把那一行删掉，表里只留这 4 个槽位（``LEGACY_PROFILE_KEYS``）。
 - ``experience USING fts5(task, steps, task_raw UNINDEXED, tokenize='unicode61')``：
   多步且成功的任务才写入；``task`` 存 bigram 串（给 FTS5 分词用），``steps`` 存
   ``tool(args) -> tool(args)``，``task_raw UNINDEXED`` 存任务原文——不参与索引，只用于
@@ -38,6 +41,9 @@ __all__ = [
     "DEFAULT_DB_PATH",
     "MIN_OK_STEPS",
     "MAX_CONTEXT_CHARS",
+    "PROFILE_KEYS",
+    "MAX_PREFERENCE_CHARS",
+    "LEGACY_PROFILE_KEYS",
 ]
 
 #: 默认数据库路径：data/memory.db（.gitignore 已忽略 data/*.db）
@@ -49,6 +55,19 @@ MIN_OK_STEPS = 2
 #: 注入 system prompt 的经验文本上限（字符）：经验块挂在 system 里不会被 trim，
 #: 必须在源头截断，别让一条超长历史经验把预算吃光。
 MAX_CONTEXT_CHARS = 600
+
+#: 用户画像允许的 4 个固定 key（白名单，顺序就是拼进 prompt 的顺序）。
+#: 画像不是自由 KV 表：``set_profile`` 只认这 4 个，写别的 key 直接 ``ValueError``，
+#: 免得模型 / 旧代码随手加字段把这张只该有 4 行的表撑乱。
+PROFILE_KEYS: tuple[str, ...] = ("用户", "常用城市", "常用目录", "回答偏好")
+
+#: 「回答偏好」最多写多少个字：它是一句话的输出习惯（如「先给结论再展开讲」），
+#: 不是小作文也不是自由 KV；写太长 ``set_profile`` 直接 ``ValueError``，别让画像把 system 预算吃光。
+MAX_PREFERENCE_CHARS = 50
+
+#: 旧版画像的废弃槽位：第 4 个 key 曾经是「常调用工具」，现在已经换成「回答偏好」。
+#: 初始化时会把表里这个旧 key 的行删掉，保证画像表只剩固定 4 个槽位。
+LEGACY_PROFILE_KEYS: tuple[str, ...] = ("常调用工具",)
 
 _ASCII_TOKEN = re.compile(r"[\u4e00-\u9fff]+|[a-z0-9_.\-]+")
 
@@ -119,6 +138,9 @@ class LongTermMemory:
                 );
                 """
             )
+            # 旧库迁移：第 4 个画像槽位由「常调用工具」改成「回答偏好」，旧 key 的行直接删掉
+            for old_key in LEGACY_PROFILE_KEYS:
+                self._conn.execute("DELETE FROM user_profile WHERE key = ?", (old_key,))
             self._conn.commit()
 
     # ------------------------------------------------------------ 经验库：写
@@ -221,11 +243,26 @@ class LongTermMemory:
     # ------------------------------------------------------------ 用户画像
 
     def set_profile(self, key: str, value: str) -> None:
-        """写一条画像键值（存在则覆盖）。"""
+        """写一条画像键值（存在则覆盖）。
+
+        key 只允许 ``PROFILE_KEYS`` 里的 4 个固定槽位（用户 / 常用城市 / 常用目录 /
+        回答偏好），其它一律 ``ValueError``：画像表不接受自由 key；已经废弃的旧 key
+        （``LEGACY_PROFILE_KEYS``）同样不认。``回答偏好`` 最多 ``MAX_PREFERENCE_CHARS``
+        个字，写空串表示清掉这条偏好。
+        """
         k = str(key or "").strip()
         if not k:
             raise ValueError("profile key 不能为空")
+        if k not in PROFILE_KEYS:
+            raise ValueError(
+                f"未知的画像 key {k!r}：只允许 {' / '.join(PROFILE_KEYS)} 这 {len(PROFILE_KEYS)} 个"
+            )
         v = str(value if value is not None else "").strip()
+        if k == "回答偏好" and len(v) > MAX_PREFERENCE_CHARS:
+            raise ValueError(
+                f"回答偏好 最多只能写 {MAX_PREFERENCE_CHARS} 个字（一句话说清即可），"
+                f"收到 {len(v)} 个字"
+            )
         with self._lock:
             self._conn.execute(
                 "INSERT INTO user_profile(key, value) VALUES (?, ?) "
@@ -242,14 +279,19 @@ class LongTermMemory:
         return str(row["value"]) if row is not None else default
 
     def profile(self) -> dict[str, str]:
-        """全部画像键值（按 key 排序，保证输出稳定）。"""
+        """全部画像键值，按 ``PROFILE_KEYS`` 的固定顺序输出（只列库里真有的 key）。
+
+        只认白名单里的 4 个槽位：就算有人绕过 ``set_profile`` 直接往表里塞了别的 key，
+        这里也不会读出来、更不会拼进 prompt——画像永远最多 4 行。旧库里的废弃 key
+        （``LEGACY_PROFILE_KEYS``）在初始化时已经被删掉了。
+        """
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT key, value FROM user_profile ORDER BY key"
-            ).fetchall()
-        return {str(r["key"]): str(r["value"]) for r in rows}
+            rows = self._conn.execute("SELECT key, value FROM user_profile").fetchall()
+        data = {str(r["key"]): str(r["value"]) for r in rows}
+        return {k: data[k] for k in PROFILE_KEYS if k in data}
 
     def delete_profile(self, key: str) -> None:
+        """删一条画像（不受白名单限制：清理旧库里残留的自由 key 用）。"""
         with self._lock:
             self._conn.execute("DELETE FROM user_profile WHERE key = ?", (str(key),))
             self._conn.commit()
